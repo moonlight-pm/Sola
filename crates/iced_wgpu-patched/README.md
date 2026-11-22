@@ -1,6 +1,6 @@
 # iced_wgpu (Sola patch of 0.14.0)
 
-Upstream `iced_wgpu` 0.14.0 plus one change:
+Upstream `iced_wgpu` 0.14.0 plus three changes:
 
 **A window's image atlas starts at 512² instead of 2048².**
 
@@ -14,6 +14,16 @@ already took (`Cache::upload_raster`): the worker gives it a texture of its
 own. Without that it would be split across layers, and a scaled image shows
 seams between the pieces. An SVG is rasterized at the size it is drawn, so
 one larger than a layer is still split, drawn 1:1 with no seam.
+
+**A lost device calls a hook** (`window::compositor::on_device_lost`). The
+kit restarts the app in place there, instead of a window recreating its
+surface on a dead device at 100% CPU.
+
+**A surface the driver refuses to configure is asked again, then goes to
+that hook.** `Surface::configure` reported the refusal to wgpu's default
+error handler, which panics; wgpu calls any failed Vulkan surface query "does
+not support the adapter's queue family". Paint died so while it opened a
+picture's window (2026-11-22). The configure now runs in an error scope.
 
 Do not edit this as if it were a Sola crate. Re-diff against iced 0.14
 `iced_wgpu` when bumping iced.

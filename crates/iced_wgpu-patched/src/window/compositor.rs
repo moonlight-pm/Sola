@@ -346,19 +346,40 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) {
-        surface.configure(
-            &self.engine.device,
-            &wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: self.format,
-                present_mode: self.settings.present_mode,
-                width,
-                height,
-                alpha_mode: self.alpha_mode,
-                view_formats: vec![],
-                desired_maximum_frame_latency: 1,
-            },
-        );
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.format,
+            present_mode: self.settings.present_mode,
+            width,
+            height,
+            alpha_mode: self.alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+        // Sola: a configure the driver refuses went to wgpu's default error
+        // handler, which panics. wgpu reports any failed Vulkan surface
+        // query as "does not support the adapter's queue family"; Paint
+        // died so opening a picture's window (2026-11-22). Ask once more,
+        // and if the driver still refuses, do what a lost device does.
+        for attempt in 1..=2 {
+            self.engine
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            surface.configure(&self.engine.device, &config);
+            let error = futures::FutureExt::now_or_never(
+                self.engine.device.pop_error_scope(),
+            )
+            .flatten();
+            let Some(error) = error else {
+                return;
+            };
+            log::error!("surface configure failed (attempt {attempt}): {error}");
+        }
+        let message = "the driver refused a window's surface twice";
+        match DEVICE_LOST.get() {
+            Some(hook) => hook(message),
+            None => panic!("{message}"),
+        }
     }
 
     fn information(&self) -> compositor::Information {
