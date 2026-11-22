@@ -87,11 +87,18 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                 crate::client::layer_shell::attach_output(state, &output, qh);
                 state.outputs.push(output);
             }
+            // Either way River will not take this connection as its window
+            // manager, and a desk without one is frozen. Exit 1 so PID 1
+            // restarts sola-river: the next one connects once the old
+            // manager's connection is gone (unavailable), or to the
+            // compositor that comes back (finished; we never send stop).
             Event::Unavailable => {
-                error!("river_window_manager_v1 unavailable");
+                error!("river_window_manager_v1 unavailable; exiting so sola-river is restarted");
+                std::process::exit(1);
             }
             Event::Finished => {
-                warn!("river_window_manager_v1 finished");
+                error!("river_window_manager_v1 finished; exiting so sola-river is restarted");
+                std::process::exit(1);
             }
             _ => {}
         }
