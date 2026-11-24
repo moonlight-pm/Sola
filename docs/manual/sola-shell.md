@@ -253,7 +253,11 @@ Their own island, right of the apps'.
   (**Disconnect**), the paired ones not connected (**Connect**), and
   **Add device**, which searches and lists named devices nearby (**Pair**)
   until **Done**. A device that needs a PIN or a passkey asks in the
-  panel. The Shell reaches BlueZ on the system bus, at
+  panel. A device you pair or connect here is trusted, so a keyboard or
+  mouse comes back by itself after a sleep, a restart or a
+  **Disconnect**: press a key or move it. A Bluetooth device does not
+  wake the machine from sleep (Oath's sleep wakes on USB keys and mice,
+  the power button and Wake-on-LAN). The Shell reaches BlueZ on the system bus, at
   `DBUS_SYSTEM_BUS_ADDRESS` when it is set, else
   `/run/dbus/system_bus_socket`. On Oath that is `svc:dbus-system`, and
   BlueZ is `svc:bluetooth`; the `desk` profile has both, and a machine

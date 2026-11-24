@@ -33,6 +33,9 @@ trait Device1 {
     fn connect(&self) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     fn pair(&self) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn set_trusted(&self, value: bool) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -441,6 +444,7 @@ async fn handle_cmd(
                             let _ = event_tx
                                 .unbounded_send(Event::Notice(Some("Couldn't connect.".into())));
                         } else {
+                            trust(&d, &path).await;
                             let _ = event_tx.unbounded_send(Event::Notice(None));
                         }
                     }
@@ -468,6 +472,7 @@ async fn handle_cmd(
                             let _ = event_tx
                                 .unbounded_send(Event::Notice(Some("Couldn't connect.".into())));
                         } else {
+                            trust(&d, &path).await;
                             let _ = event_tx.unbounded_send(Event::Notice(None));
                         }
                     }
@@ -614,6 +619,17 @@ async fn adapter_proxy(
 async fn device_proxy(conn: &zbus::Connection, path: &str) -> zbus::Result<Device1Proxy<'static>> {
     let path = ObjectPath::try_from(path.to_string())?;
     Device1Proxy::builder(conn).path(path)?.build().await
+}
+
+/// A device connected from this panel is one the user wants back: BlueZ
+/// keeps an untrusted LE device out of its auto-connect list after any
+/// Disconnect (until the next Connect or bluetoothd restart), so a mouse
+/// or keyboard would stay away after a sleep or a power cycle. GNOME and
+/// Blueman trust on pair the same way.
+async fn trust(d: &Device1Proxy<'_>, path: &str) {
+    if let Err(e) = d.set_trusted(true).await {
+        tracing::warn!(%path, "bluetooth trust: {e}");
+    }
 }
 
 async fn start_discovery(
