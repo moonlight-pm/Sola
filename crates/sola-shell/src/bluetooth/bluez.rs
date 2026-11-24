@@ -13,6 +13,10 @@ use super::{Adapter, Command, Device, Event, Snapshot, looks_like_address};
 
 const POLL: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(5);
+/// No BlueZ call may hold the panel forever: BlueZ answers Disconnect only
+/// when the link drops, and a device removed first never answers. Long
+/// enough for a pairing that waits on a passkey (BlueZ gives an agent 60 s).
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[zbus::proxy(interface = "org.bluez.Adapter1", default_service = "org.bluez")]
 trait Adapter1 {
@@ -263,7 +267,7 @@ async fn session(
     };
 
     let conn = match system_bus() {
-        Ok(b) => match b.serve_at(AGENT_PATH, agent) {
+        Ok(b) => match b.method_timeout(CALL_TIMEOUT).serve_at(AGENT_PATH, agent) {
             Ok(b) => match b.build().await {
                 Ok(c) => c,
                 Err(e) => {
@@ -298,6 +302,10 @@ async fn session(
             return SessionEnd::Disconnected;
         }
     };
+
+    // bluetoothd restarting (an update, a changed svc) forgets this
+    // session's agent and discovery: start a new session when it does.
+    let mut owner = om.inner().receive_owner_changed().await.ok();
 
     register_agent(&conn).await;
 
@@ -349,6 +357,20 @@ async fn session(
                     push_snapshot(&conn, &om, event_tx, &inner).await;
                 }
             }
+            owner_ev = async {
+                match owner.as_mut() {
+                    Some(s) => s.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match owner_ev {
+                    None => owner = None,
+                    Some(o) => {
+                        tracing::info!(owner = ?o, "bluetooth: bluetoothd changed, new session");
+                        return SessionEnd::Disconnected;
+                    }
+                }
+            }
         }
     }
 }
@@ -396,10 +418,9 @@ async fn handle_cmd(
             push_snapshot(conn, om, event_tx, inner).await;
         }
         Command::SetDiscovering(on) => {
-            if on == *discovering {
-                if on {
-                    push_snapshot(conn, om, event_tx, inner).await;
-                }
+            // Ask BlueZ each time rather than trust `discovering`: a power
+            // cycle from elsewhere ends this client's discovery unseen.
+            if !on && !*discovering {
                 return CmdResult::Ok;
             }
             if on {
@@ -419,18 +440,28 @@ async fn handle_cmd(
             push_snapshot(conn, om, event_tx, inner).await;
         }
         Command::Disconnect(path) => {
-            match device_proxy(conn, &path).await {
-                Ok(d) => {
-                    if let Err(e) = d.disconnect().await {
-                        tracing::warn!(%path, "bluetooth disconnect: {e}");
-                        let _ = event_tx
-                            .unbounded_send(Event::Notice(Some("Couldn't disconnect.".into())));
+            // Off the loop, as Connect and Pair: BlueZ answers when the
+            // link drops, which may be never.
+            let conn = conn.clone();
+            let event_tx = event_tx.clone();
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                match device_proxy(&conn, &path).await {
+                    Ok(d) => {
+                        if let Err(e) = d.disconnect().await {
+                            tracing::warn!(%path, "bluetooth disconnect: {e}");
+                            let _ = event_tx.unbounded_send(Event::Notice(Some(
+                                "Couldn't disconnect.".into(),
+                            )));
+                        }
                     }
+                    Err(e) => tracing::debug!(%path, "bluetooth device: {e}"),
                 }
-                Err(e) => tracing::debug!(%path, "bluetooth device: {e}"),
-            }
-            let _ = event_tx.unbounded_send(Event::Busy(None));
-            push_snapshot(conn, om, event_tx, inner).await;
+                let _ = event_tx.unbounded_send(Event::Busy(None));
+                if let Ok(om) = object_manager(&conn).await {
+                    push_snapshot(&conn, &om, &event_tx, &inner).await;
+                }
+            });
         }
         Command::Connect(path) => {
             let conn = conn.clone();
