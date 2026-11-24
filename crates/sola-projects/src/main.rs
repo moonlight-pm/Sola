@@ -431,7 +431,7 @@ fn close_io_task(panes: Vec<DetachedPane>, tab_id: String) -> Task<Msg> {
 }
 
 /// [`App::resume_argv`] for a pane's status on `m`: its Grok or Claude
-/// session, if that is still on disk there.
+/// session or its Antigravity conversation, if that is still on disk there.
 fn resume_argv_on(m: &Machine, st: &status::PaneStatus) -> Option<Vec<String>> {
     let sid = st.resume_session_id()?;
     if st.is_grok() {
@@ -447,6 +447,13 @@ fn resume_argv_on(m: &Machine, st: &status::PaneStatus) -> Option<Vec<String>> {
             return None;
         }
         return Some(cli::claude_resume_argv(sid));
+    }
+    if st.is_agy() {
+        if !status::agy_conversation_exists(m, sid) {
+            tracing::warn!(conversation = %sid, "stored agy conversation not on disk; starting a shell");
+            return None;
+        }
+        return Some(cli::agy_resume_argv(sid));
     }
     None
 }
@@ -705,14 +712,17 @@ impl App {
                     );
                     return Task::none();
                 };
-                // A status line's gauges: the bar's, nothing else.
+                // A status line's gauges: the bar's. Nothing else, but
+                // that a tool waits on your confirmation (Antigravity's).
                 if let Some(gauges) = incoming.gauges.clone() {
                     let st = self.pane_status.entry(id.clone()).or_default();
                     if st.gauges != gauges {
                         st.gauges = gauges;
                         self.sync_row(&id);
                     }
-                    return Task::none();
+                    if incoming.mapped.status.is_none() {
+                        return Task::none();
+                    }
                 }
                 self.islands.note_hook(&id, incoming.ask.clone());
                 let prev = self

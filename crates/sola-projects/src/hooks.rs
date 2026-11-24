@@ -1,5 +1,6 @@
-//! Grok, Codex, and Claude hooks: installed on each computer Projects
-//! has sessions on, read off that computer's hook log ([`log`]).
+//! Grok, Codex, Claude, and Antigravity (`agy`) hooks: installed on each
+//! computer Projects has sessions on, read off that computer's hook log
+//! ([`log`]).
 //!
 //! OpenCode stays presence-only. Identity is `SOLA_PANE_ID` (and the
 //! payload's cwd), not the hook file name.
@@ -50,8 +51,10 @@ pub fn start() {
             codex_hooks = %paths.codex_hooks_json.display(),
             claude_script = %paths.claude_script_path.display(),
             claude_settings = %paths.claude_settings_json.display(),
+            agy_hooks = %paths.agy_hooks_json.display(),
+            agy_settings = %paths.agy_settings_json.display(),
             log = %self::log::local_path().display(),
-            "installed grok, codex, and claude sola-status hooks"
+            "installed grok, codex, claude, and agy sola-status hooks"
         );
     }
     self::log::follow_local(sender());

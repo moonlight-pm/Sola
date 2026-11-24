@@ -5,7 +5,9 @@
 //! fast mode — none of which its hooks or transcript carry. Projects
 //! installs that command ([`crate::hooks`]); it writes the payload to the
 //! hook log as a `gauge` line when one of these changes, and every
-//! computer watching the session reads it there.
+//! computer watching the session reads it there. Antigravity's status line
+//! gives the context's use, the model and its effort the same way
+//! (`gauge-agy`).
 
 use serde_json::Value;
 
@@ -25,6 +27,9 @@ pub struct Gauges {
     pub seven_day: Option<u8>,
     /// A gateway's spend limit: dollars used and the limit.
     pub spend: Option<(u64, u64)>,
+    /// The model by name, when the status line names it as it should be
+    /// shown (Antigravity's `model.display_name`).
+    pub model: Option<String>,
 }
 
 fn pct(v: &Value) -> Option<u8> {
@@ -49,6 +54,22 @@ impl Gauges {
                 .as_f64()
                 .zip(spend["limit_usd"].as_f64())
                 .map(|(u, l)| (u.round() as u64, l.round() as u64)),
+            model: None,
+        }
+    }
+
+    /// Read Antigravity's status line payload: the context as Claude's
+    /// says it, the model and its effort under `model`.
+    pub fn from_agy_statusline(v: &Value) -> Self {
+        let cw = &v["context_window"];
+        let model = &v["model"];
+        let named = |s: &Value| s.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Self {
+            context_pct: pct(&cw["used_percentage"]),
+            window: cw["context_window_size"].as_u64(),
+            effort: named(&model["effort"]),
+            model: named(&model["display_name"]).or_else(|| named(&model["id"])),
+            ..Self::default()
         }
     }
 }
@@ -77,6 +98,27 @@ mod tests {
                 five_hour: Some(32),
                 seven_day: Some(18),
                 spend: None,
+                model: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_agy_status_line_gives_its_gauges() {
+        let v: Value = serde_json::from_str(
+            r#"{"session_id":"c","model":{"id":"gemini-3.5-pro","display_name":"Gemini 3.5 Pro","effort":"high"},
+                "context_window":{"context_window_size":1048576,"used_percentage":12.4},
+                "quota":{"gemini-weekly":{"remaining_fraction":0.93}},"agent_state":"working"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Gauges::from_agy_statusline(&v),
+            Gauges {
+                context_pct: Some(12),
+                window: Some(1_048_576),
+                effort: Some("high".into()),
+                model: Some("Gemini 3.5 Pro".into()),
+                ..Gauges::default()
             }
         );
     }

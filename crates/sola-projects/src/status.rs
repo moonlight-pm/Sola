@@ -301,6 +301,10 @@ impl PaneStatus {
         self.agent.as_deref() == Some("claude")
     }
 
+    pub fn is_agy(&self) -> bool {
+        self.agent.as_deref() == Some("agy")
+    }
+
     /// Bind this Codex pane to the live rollout for `cwd` and raise
     /// working/done from `task_started` / `task_complete`.
     ///
@@ -370,7 +374,7 @@ impl PaneStatus {
     /// (`claude --resume`). Needs that agent still named on the pane
     /// (exited-to-shell is not a resume) and a non-empty id.
     pub fn resume_session_id(&self) -> Option<&str> {
-        if !self.is_grok() && !self.is_claude() {
+        if !self.is_grok() && !self.is_claude() && !self.is_agy() {
             return None;
         }
         self.owner_session
@@ -687,6 +691,15 @@ fn line_is_codex_compacted(head: &[u8]) -> bool {
 }
 
 /// True when `~/.claude/projects/*/<session_id>.jsonl` exists.
+/// Antigravity keeps conversation `id` in `brain/<id>/`.
+pub fn agy_conversation_exists(m: &Machine, id: &str) -> bool {
+    agy_conversation_exists_in(m, &m.agent_home(Agent::Agy), id)
+}
+
+fn agy_conversation_exists_in(m: &Machine, home: &Path, id: &str) -> bool {
+    is_session_id(id) && m.stat(&home.join("brain").join(id)).is_some_and(|e| e.dir)
+}
+
 pub fn claude_session_exists(m: &Machine, session_id: &str) -> bool {
     find_claude_transcript(m, &m.agent_home(Agent::Claude), session_id).is_some()
 }
@@ -1153,6 +1166,22 @@ mod tests {
     }
 
     #[test]
+    fn an_agy_conversation_is_its_brain_folder() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!("sola-agy-brain-{n}"));
+        std::fs::create_dir_all(home.join("brain/ec33ebf9")).unwrap();
+        std::fs::write(home.join("brain/a-file"), "").unwrap();
+        assert!(agy_conversation_exists_in(&Machine::Local, &home, "ec33ebf9"));
+        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "missing"));
+        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "a-file"));
+        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "../brain"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn claude_project_encoding_and_compaction_count() {
         assert_eq!(
             encode_claude_project(Path::new("/home/joshua/Workspace/Exit")),
@@ -1470,6 +1499,8 @@ mod tests {
         pane.agent = Some("grok".into());
         assert_eq!(pane.resume_session_id(), Some("sid-a"));
         pane.agent = Some("claude".into());
+        assert_eq!(pane.resume_session_id(), Some("sid-a"));
+        pane.agent = Some("agy".into());
         assert_eq!(pane.resume_session_id(), Some("sid-a"));
         pane.agent = Some("codex".into());
         assert_eq!(pane.resume_session_id(), None);

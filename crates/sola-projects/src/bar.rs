@@ -40,6 +40,7 @@ fn agent_name(agent: Option<&str>) -> String {
         Some("claude") => "Claude".into(),
         Some("codex") => "Codex".into(),
         Some("grok") => "Grok".into(),
+        Some("agy") => "Antigravity".into(),
         Some(other) => other.to_string(),
         None => "Shell".into(),
     }
@@ -52,14 +53,17 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 pub fn line(st: Option<&PaneStatus>) -> Line {
     let agent = st.and_then(|s| s.agent.as_deref());
     let mut figures = Vec::new();
-    let tracked = matches!(agent, Some("claude" | "codex" | "grok"));
+    let tracked = matches!(agent, Some("claude" | "codex" | "grok" | "agy"));
     if let (Some(st), true) = (st, tracked) {
         let s = &st.stats;
         if s.turns > 0 {
             figures.push((s.turns.to_string(), plural(s.turns.into(), "turn", "turns")));
         }
-        let c = u64::from(st.compaction_count);
-        figures.push((c.to_string(), plural(c, "compaction", "compactions")));
+        // Nothing Antigravity writes that we read counts its compactions.
+        if agent != Some("agy") {
+            let c = u64::from(st.compaction_count);
+            figures.push((c.to_string(), plural(c, "compaction", "compactions")));
+        }
         let g = &st.gauges;
         let word = match g.window.or(s.window) {
             Some(w) => format!("of {} context", short_tokens(w)),
@@ -92,7 +96,9 @@ pub fn line(st: Option<&PaneStatus>) -> Line {
         .unwrap_or_default();
     Line {
         agent: agent_name(agent),
-        model: st.and_then(|s| s.stats.model.as_deref()).map(model_label),
+        model: st.and_then(|s| {
+            s.stats.model.as_deref().map(model_label).or_else(|| s.gauges.model.clone())
+        }),
         modes,
         figures,
     }
@@ -210,6 +216,26 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_shows_its_model_effort_and_context() {
+        let st = PaneStatus {
+            agent: Some("agy".into()),
+            gauges: crate::gauges::Gauges {
+                context_pct: Some(12),
+                window: Some(1_048_576),
+                effort: Some("high".into()),
+                model: Some("Gemini 3.5 Pro".into()),
+                ..Default::default()
+            },
+            ..PaneStatus::default()
+        };
+        let l = line(Some(&st));
+        assert_eq!(l.agent, "Antigravity");
+        assert_eq!(l.model.as_deref(), Some("Gemini 3.5 Pro"));
+        assert_eq!(l.modes, vec!["high".to_string()]);
+        assert_eq!(l.figures, vec![("12%".into(), "of 1M context".into())]);
+    }
+
+    #[test]
     fn a_shell_shows_only_that() {
         assert_eq!(
             line(None),
@@ -231,6 +257,7 @@ mod tests {
                 five_hour: Some(32),
                 seven_day: Some(18),
                 spend: None,
+                model: None,
             },
             ..PaneStatus::default()
         };

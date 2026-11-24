@@ -1,7 +1,8 @@
 //! Process-tree presence. Tells us *who* is in the pane, not state.
 //!
 //! Grok is preferred when several agents share a tree. OpenCode is
-//! presence-only; Grok, Codex, and Claude also get hooks.
+//! presence-only; Grok, Codex, Claude, and Antigravity (`agy`) also get
+//! hooks.
 
 use sola_terminal::tmux;
 use std::collections::{HashMap, VecDeque};
@@ -10,7 +11,7 @@ use std::fs;
 use crate::machine::Machine;
 
 /// Known agent binaries, Grok first.
-pub const AGENTS: &[&str] = &["grok", "claude", "codex", "opencode"];
+pub const AGENTS: &[&str] = &["grok", "claude", "codex", "agy", "opencode"];
 
 /// Who is live in the pane. `Unknown` means the walk failed — do not
 /// treat that as “back to shell” or a live agent will flicker idle.
@@ -256,6 +257,8 @@ mod tests {
         assert_eq!(agent_from_name("claude"), Some("claude"));
         assert_eq!(agent_from_name("codex"), Some("codex"));
         assert_eq!(agent_from_name("codex-0.50.0"), Some("codex"));
+        assert_eq!(agent_from_name("/home/u/.local/bin/agy"), Some("agy"));
+        assert_eq!(agent_from_name("agent"), None);
         assert_eq!(agent_from_name("bash"), None);
         assert_eq!(AGENTS[0], "grok");
     }

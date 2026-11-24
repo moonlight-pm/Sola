@@ -1,6 +1,6 @@
-//! Grok / Codex / Claude hook events → status.
+//! Grok / Codex / Claude / Antigravity hook events → status.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::status::AgentStatus;
 
@@ -35,8 +35,39 @@ pub fn map_claude(payload: &Value) -> Option<MappedHook> {
     map_payload(payload, "claude")
 }
 
+/// Antigravity's (`agy`) events, once [`flatten_agy`] has put them in the
+/// same vocabulary.
+pub fn map_agy(payload: &Value) -> Option<MappedHook> {
+    map_payload(payload, "agy")
+}
+
+/// An Antigravity hook line's payload (`{"hook_event_name", "payload"}`,
+/// the event named by our hook's command) in the fields the others use:
+/// `conversationId` is the session, the first of `workspacePaths` the cwd,
+/// `toolCall` the tool, `lastUserInput` the prompt. A turn's first model
+/// call (`PreInvocation`, `invocationNum` 0) is its prompt's submission;
+/// a later one is work.
+pub fn flatten_agy(wrapped: &Value) -> Value {
+    let p = &wrapped["payload"];
+    let event = wrapped["hook_event_name"].as_str().unwrap_or_default();
+    let event = match (event, p["invocationNum"].as_u64()) {
+        ("PreInvocation", Some(0)) => "UserPromptSubmit",
+        (e, _) => e,
+    };
+    json!({
+        "hook_event_name": event,
+        "session_id": p["conversationId"],
+        "cwd": p["workspacePaths"][0],
+        "prompt": p["lastUserInput"],
+        "tool_name": p["toolCall"]["name"],
+        "tool_input": p["toolCall"]["args"],
+    })
+}
+
 pub fn map_agent(agent: &str, payload: &Value) -> Option<MappedHook> {
-    if agent.eq_ignore_ascii_case("codex") {
+    if agent.eq_ignore_ascii_case("agy") {
+        map_agy(payload)
+    } else if agent.eq_ignore_ascii_case("codex") {
         map_codex(payload)
     } else if agent.eq_ignore_ascii_case("claude") {
         map_claude(payload)
@@ -113,7 +144,7 @@ fn map_payload(payload: &Value, kind: &str) -> Option<MappedHook> {
 
     let status = if matches!(
         event.as_str(),
-        "user_prompt_submit" | "post_tool_use" | "post_tool_use_failure"
+        "user_prompt_submit" | "post_tool_use" | "post_tool_use_failure" | "pre_invocation"
     ) {
         Some(AgentStatus::Working)
     } else if event == "pre_tool_use" {
@@ -216,7 +247,9 @@ fn is_ask_user(tool: Option<&str>) -> bool {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    norm == "askuserquestion" || norm == "requestuserinput"
+    // Antigravity's: `ask_question`, and `ask_permission` (it asks before
+    // acting, not a tool's confirmation).
+    matches!(norm.as_str(), "askuserquestion" | "requestuserinput" | "askquestion" | "askpermission")
 }
 
 fn string_field(payload: &Value, keys: &[&str]) -> Option<String> {
@@ -386,6 +419,41 @@ mod tests {
         .unwrap();
         assert!(start.clear_turn);
         assert!(start.claim);
+    }
+
+    fn agy(event: &str, payload: Value) -> Option<MappedHook> {
+        map_agy(&flatten_agy(&json!({"hook_event_name": event, "payload": payload})))
+    }
+
+    #[test]
+    fn agy_events_map() {
+        let base = json!({"conversationId": "c1", "workspacePaths": ["/src"], "lastUserInput": "fix it"});
+        let start = agy("SessionStart", base.clone()).unwrap();
+        assert!(start.claim && start.clear_turn && start.status.is_none());
+        assert_eq!(start.session_id.as_deref(), Some("c1"));
+        let mut first = base.clone();
+        first["invocationNum"] = json!(0);
+        let turn = agy("PreInvocation", first).unwrap();
+        assert!(turn.claim, "a turn's first model call claims, as a prompt does");
+        assert_eq!(turn.status, Some(AgentStatus::Working));
+        assert_eq!(turn.prompt.as_deref(), Some("fix it"));
+        let mut later = base.clone();
+        later["invocationNum"] = json!(3);
+        let work = agy("PreInvocation", later).unwrap();
+        assert!(!work.claim);
+        assert_eq!(work.status, Some(AgentStatus::Working));
+        let mut tool = base.clone();
+        tool["toolCall"] = json!({"name": "run_command", "args": {"CommandLine": "ls"}});
+        let pre = agy("PreToolUse", tool.clone()).unwrap();
+        assert_eq!(pre.status, Some(AgentStatus::Working));
+        assert_eq!(pre.tool.as_deref(), Some("run_command"));
+        tool["toolCall"]["name"] = json!("ask_question");
+        assert_eq!(agy("PreToolUse", tool).unwrap().status, Some(AgentStatus::Waiting));
+        let mut stop = base.clone();
+        stop["terminationReason"] = json!("model_stop");
+        assert_eq!(agy("Stop", stop).unwrap().status, Some(AgentStatus::Done));
+        assert!(agy("PostInvocation", base.clone()).is_none());
+        assert!(agy("", base).is_none());
     }
 
     #[test]

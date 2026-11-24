@@ -54,10 +54,6 @@ pub fn from_json(
     } else {
         value.get("payload").cloned().unwrap_or(value)
     };
-    let cwd = string_cwd(&event);
-    if pane_id.is_empty() && cwd.is_none() {
-        return Ok(None);
-    }
     let agent = path_agent
         .or_else(|| {
             event
@@ -69,6 +65,11 @@ pub fn from_json(
         })
         .filter(|s| crate::cli::is_first_class(s))
         .unwrap_or_else(|| "grok".into());
+    let event = if agent == "agy" { map::flatten_agy(&event) } else { event };
+    let cwd = string_cwd(&event);
+    if pane_id.is_empty() && cwd.is_none() {
+        return Ok(None);
+    }
     let Some(mapped) = map::map_agent(&agent, &event) else {
         return Ok(None);
     };
@@ -83,9 +84,11 @@ pub fn from_json(
     }))
 }
 
-/// A `gauge` line's payload (Claude's status line): its session's gauges,
-/// placed as a hook would be (its pane, cwd and session id).
-pub fn gauge_from_json(pane_header: Option<String>, body: &[u8]) -> Option<Incoming> {
+/// A status line's payload (a `gauge` line: Claude's; `gauge-agy`:
+/// Antigravity's): its session's gauges, placed as a hook would be (its
+/// pane, cwd and session id). Antigravity's also says when a tool waits on
+/// your confirmation, which no hook of its says: that is `Waiting`.
+pub fn gauge_from_json(agent: &str, pane_header: Option<String>, body: &[u8]) -> Option<Incoming> {
     let v: Value = serde_json::from_slice(body).ok()?;
     let session_id = v["session_id"].as_str().map(str::to_string);
     let cwd = v["workspace"]["current_dir"]
@@ -96,12 +99,20 @@ pub fn gauge_from_json(pane_header: Option<String>, body: &[u8]) -> Option<Incom
     if pane_id.is_empty() && cwd.is_none() {
         return None;
     }
+    let agy = agent == "agy";
+    let (gauges, status) = if agy {
+        let pending = v["tool_confirmation_pending"].as_bool() == Some(true);
+        let waiting = pending.then_some(crate::status::AgentStatus::Waiting);
+        (crate::gauges::Gauges::from_agy_statusline(&v), waiting)
+    } else {
+        (crate::gauges::Gauges::from_statusline(&v), None)
+    };
     Some(Incoming {
         host: None,
         pane_id,
-        agent: "claude".into(),
+        agent: agent.into(),
         mapped: MappedHook {
-            status: None,
+            status,
             clear_turn: false,
             claim: false,
             session_end: false,
@@ -112,7 +123,7 @@ pub fn gauge_from_json(pane_header: Option<String>, body: &[u8]) -> Option<Incom
         },
         cwd,
         ask: None,
-        gauges: Some(crate::gauges::Gauges::from_statusline(&v)),
+        gauges: Some(gauges),
     })
 }
 
@@ -230,6 +241,35 @@ mod tests {
         assert_eq!(got.agent, "claude");
         assert_eq!(got.mapped.status, Some(crate::status::AgentStatus::Done));
         assert_eq!(got.cwd.as_deref(), Some("/src/app"));
+    }
+
+    #[test]
+    fn parses_an_agy_event() {
+        let body = br#"{"hook_event_name":"Stop","payload":{"conversationId":"c1","workspacePaths":["/src/app"],"terminationReason":"model_stop"}}"#;
+        let got = from_json(Some("pane-a".into()), Some("agy".into()), body)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.agent, "agy");
+        assert_eq!(got.mapped.status, Some(crate::status::AgentStatus::Done));
+        assert_eq!(got.mapped.session_id.as_deref(), Some("c1"));
+        assert_eq!(got.cwd.as_deref(), Some("/src/app"));
+    }
+
+    #[test]
+    fn an_agy_status_line_waits_while_a_tool_does() {
+        let line = |extra: &str| {
+            format!(r#"{{"session_id":"c1","workspace":{{"current_dir":"/src"}},"context_window":{{"used_percentage":40}}{extra}}}"#)
+        };
+        let calm = gauge_from_json("agy", Some("p".into()), line("").as_bytes()).unwrap();
+        assert_eq!(calm.agent, "agy");
+        assert_eq!(calm.mapped.status, None);
+        assert_eq!(calm.gauges.as_ref().unwrap().context_pct, Some(40));
+        let asked = line(r#","tool_confirmation_pending":true"#);
+        let waiting = gauge_from_json("agy", Some("p".into()), asked.as_bytes()).unwrap();
+        assert_eq!(waiting.mapped.status, Some(crate::status::AgentStatus::Waiting));
+        assert_eq!(waiting.mapped.session_id.as_deref(), Some("c1"));
+        let claude = gauge_from_json("claude", Some("p".into()), asked.as_bytes()).unwrap();
+        assert_eq!(claude.mapped.status, None, "only Antigravity's says so");
     }
 
     #[test]
