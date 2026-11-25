@@ -1,6 +1,7 @@
 //! sola-mail — kit-native IMAP/SMTP client for Sola.
 
 mod bridge;
+mod calls;
 mod mailto;
 mod protocol;
 mod snapshot;
@@ -112,6 +113,8 @@ fn main() -> iced::Result {
                 item("prev", "Previous Message", Some(KeyCode::W.chord())),
             ],
         ))
+        // `solactl mail send`; `open` joins this owner.
+        .calls(calls::OWNER, calls::methods())
         // `mailto:` links from other apps and xdg-open (Sola's opener).
         .opens_own()
         .install();

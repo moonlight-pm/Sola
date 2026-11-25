@@ -1,6 +1,7 @@
 //! Typed commands and events between UI and mail worker.
 
 use sola_bus::topics::MailConfig;
+use sola_kit::sola_call::ReplyTx;
 
 use crate::protocol::sender::Outgoing;
 use crate::protocol::{Folder, FolderRef, LetterImage, MailId, MessageBody, MessageSummary};
@@ -72,9 +73,19 @@ pub enum MailCmd {
     Empty {
         folder: String,
     },
-    Send(Outgoing),
+    Send(Outgoing, SendBy),
     SaveDraft(Outgoing),
     Shutdown,
+}
+
+/// Who hears how a send went.
+#[derive(Debug, Clone)]
+pub enum SendBy {
+    /// The compose window: [`MailEvent::Sent`] or [`MailEvent::Failed`].
+    Compose,
+    /// A `send` call (`solactl mail send`): its reply, and nothing to the
+    /// window.
+    Call(ReplyTx),
 }
 
 /// What failed, for the UI's wording.

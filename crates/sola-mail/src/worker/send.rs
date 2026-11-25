@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::Sender;
 
-use super::cmds::{MailEvent, Op};
+use super::cmds::{MailEvent, Op, SendBy};
 use super::write::WriteCmd;
 use crate::bridge;
 use crate::protocol::sender::{self, Outgoing};
@@ -16,17 +16,19 @@ pub struct SendPlan {
     pub sent: Option<Sender<WriteCmd>>,
     /// Draft to delete once the message is out.
     pub replaced: Option<(Sender<WriteCmd>, MailId)>,
+    pub by: SendBy,
 }
 
 pub fn spawn(plan: SendPlan, msg: Outgoing) {
+    let by = plan.by.clone();
     let started = std::thread::Builder::new()
         .name("sola-mail-send".into())
         .spawn(move || match sender::send_mail(&plan.smtp, &msg) {
-            Ok(raw) => {
+            Ok(out) => {
                 if let Some(w) = &plan.sent {
                     let _ = w.send(WriteCmd::Append {
                         folder: "Sent".into(),
-                        raw,
+                        raw: out.raw,
                         draft: false,
                         replaces: None,
                     });
@@ -34,7 +36,24 @@ pub fn spawn(plan: SendPlan, msg: Outgoing) {
                 if let Some((w, id)) = plan.replaced {
                     let _ = w.send(WriteCmd::Delete(id));
                 }
-                bridge::emit(MailEvent::Sent);
+                match plan.by {
+                    SendBy::Compose => bridge::emit(MailEvent::Sent),
+                    SendBy::Call(reply) => {
+                        tracing::info!(
+                            from = msg.from.as_str(),
+                            to = msg.to.as_str(),
+                            "sent for a call"
+                        );
+                        reply.ok(serde_json::json!({
+                            "sent": true,
+                            "from": msg.from,
+                            "to": msg.to,
+                            "cc": msg.cc,
+                            "subject": msg.subject,
+                            "message_id": out.message_id,
+                        }));
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -42,16 +61,27 @@ pub fn spawn(plan: SendPlan, msg: Outgoing) {
                     smtp = plan.smtp.smtp_host.as_str(),
                     "send failed: {e}"
                 );
-                bridge::emit(MailEvent::Failed {
-                    op: Op::Send,
-                    message: e.to_string(),
-                });
+                match plan.by {
+                    SendBy::Compose => bridge::emit(MailEvent::Failed {
+                        op: Op::Send,
+                        message: e.to_string(),
+                    }),
+                    SendBy::Call(reply) => reply.err(e.to_string()),
+                }
             }
         });
     if let Err(e) = started {
-        bridge::emit(MailEvent::Failed {
-            op: Op::Send,
-            message: format!("couldn't start sending: {e}"),
-        });
+        refused(by, &format!("couldn't start sending: {e}"));
+    }
+}
+
+/// A send that never reached the server.
+pub fn refused(by: SendBy, message: &str) {
+    match by {
+        SendBy::Compose => super::fail(Op::Send, message),
+        SendBy::Call(reply) => {
+            tracing::warn!("send for a call refused: {message}");
+            reply.err(message);
+        }
     }
 }

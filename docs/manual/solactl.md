@@ -30,6 +30,7 @@ solactl browser [METHOD [ARGS…]]
 solactl bots [METHOD [ARGS…]]
 solactl design [METHOD [ARGS…]]
 solactl vault [status|lock|sync|open [-i ID]]
+solactl mail send -t ADDRS -s SUBJECT (-b TEXT | --body-file PATH) [-c ADDRS] [-f FROM] [-a PATH]…
 solactl OWNER [METHOD [ARGS…]]       # any live owner, by owner or app id
 solactl mcp [--owner OWNER]…
 solactl logs [APP] [-f]
@@ -48,7 +49,7 @@ solactl help [COMMAND…]
 | Command | Goes through | Needs |
 |---|---|---|
 | `compositor`, `desk` | Call plane; flags compiled into `solactl` | `sola-call` and the owner; `--help` needs nothing |
-| `projects`, `browser`, `bots`, `design`, `vault`, any other name | Call plane; flags read from the owner's advertised methods | `sola-call` and the owner, also for help |
+| `projects`, `browser`, `bots`, `design`, `vault`, `mail`, any other name | Call plane; flags read from the owner's advertised methods | `sola-call` and the owner, also for help |
 | `mcp` | Call plane | `sola-call`; tools appear as owners do |
 | `emit`, `background`, `badge`, `dropdown` | Bus | `sola-bus` (the picture and the badges are drawn by `sola-river`; drop-downs are the Shell's) |
 | `logs` | Files in Sola's log directory | nothing |
@@ -124,7 +125,7 @@ against it, and `design canvas.new` makes its canvas in it by default.
 
 ## Live-owner commands
 
-`solactl projects`, `browser`, `bots`, `design`, `vault`, and
+`solactl projects`, `browser`, `bots`, `design`, `vault`, `mail`, and
 `solactl NAME` for any other owner take their methods and flags from what the running
 owner advertises ([The call plane](call.md#methods-and-arguments)). The
 sections below list each owner's methods as they are advertised today.
@@ -140,8 +141,12 @@ sections below list each owner's methods as they are advertised today.
 | `browser` | `sola-browser` | `sola-browser` | While the **Browser** is open | [Browser](#browser-solactl-browser) |
 | `design` | `sola-design` | `sola-design` | While **Design** is open | [Design](#design-solactl-design) |
 | `vault` | `sola-vaultd` | `sola-vaultd` | While the vault service runs | [Vault](#vault-solactl-vault) |
+| `mail` | `sola-mail` | `sola-mail` | While **Mail** is open | [Mail](#mail-solactl-mail) |
 
-No other application offers methods: Calendar, Mail, Settings, Paint,
+An app that opens links or files answers Sola's opener with an `open`
+method under its own name (its app id, or its owner when it has one, as
+Mail does); that is how [open](#open) and `xdg-open` reach it. Beyond
+that no other application offers methods: Calendar, Settings, Paint,
 Vault (the app; its service is `vault`), and the Shell have none. The
 Shell's desktop workspaces have no `solactl` command;
 `solactl workspaces` is read as an owner name and fails with
@@ -170,7 +175,9 @@ its help text and `(required)` or `(optional)`; bool flags have no
 ### Arguments
 
 - `--name VALUE` or `-s VALUE` sets an argument; `--name=VALUE` is not
-  split. When a flag is given twice, the last one wins.
+  split. When a flag is given twice, the last one wins, except a `path`
+  flag, which then sends a list in the order given
+  (`mail send -a a.pdf -a b.png`).
 - A bool flag alone is `true`. `--name true`, `false`, `1`, or `0` sets it
   explicitly. Bool flags may come before other flags.
 - A value that starts with `-` is refused (`--name needs a value`), except
@@ -199,7 +206,8 @@ Arguments of type `path` are resolved by `solactl` before the call: `~`
 and `~/…` expand, and a relative path is taken from **your** working
 directory, not the owner's. They are `projects` `--path` and
 `--prompt-file`; `browser` `--file` and screenshot `--path`; `design`
-`--path`, `--canvas`, and `--out`; and the compositor's screenshot
+`--path`, `--canvas`, and `--out`; `mail send` `--body-file` and
+`--attach`; and the compositor's screenshot
 `--output` when you reach it by app id (`solactl sola-river screenshot`).
 Other arguments are sent as typed.
 
@@ -1106,6 +1114,54 @@ solactl vault open [-i ID]
 | `lock` | Locks the vault now | The status |
 | `sync` | Syncs with Bitwarden; fails when the vault is locked or signed out, or the sync fails. Deadline 120 s | The status |
 | `open` | Starts Vault, or brings it forward, on item `-i`, `--id` (a UUID), or on its list without one | `{"opened": ID}` (`null` without one); `id: not an item's id` for anything that is not a UUID |
+
+## Mail (`solactl mail`)
+
+Owner `mail`, process `sola-mail`, present while **Mail** is open
+([Mail](sola-mail.md)). With Mail closed it fails with `mail is not
+running`; `solactl desk launch sola-mail` starts it.
+
+```text
+solactl mail                                   # list methods
+solactl mail send --to ADDRS --subject TEXT --body TEXT
+solactl mail send ADDRS TEXT --body-file note.txt -a report.pdf -a chart.png
+solactl mail send -t 'Jane Doe <jane@example.com>' -c bob@example.com \
+  -s 'Notes' -b 'See attached.' -f hello@example.com -a notes.pdf
+```
+
+| Method | Does | Reply |
+|---|---|---|
+| `send` | Sends a message now, as **Send** does on a message written in Mail. Deadline 120 s | `{"sent": true, "from", "to", "cc", "subject", "message_id"}` |
+| `open` | A `mailto:` link from Sola's opener: a new message in Mail's window, filled from the link ([open](#open)) | `{"opened": true}` |
+
+`send` flags:
+
+| Flag | |
+|---|---|
+| `-t`, `--to ADDRS` | Required. Recipients, comma-separated; `Name <a@b.c>` works |
+| `-s`, `--subject TEXT` | Required |
+| `-b`, `--body TEXT` | The message, plain text |
+| `--body-file PATH` | The message from a file, plain text. Give `--body` or `--body-file`, not both |
+| `-c`, `--cc ADDRS` | Cc, comma-separated. There is no Bcc |
+| `-f`, `--from ADDR` | One of Mail's From addresses (Settings → Mail: the inbox, its aliases, other accounts). A bare address takes the name Settings gives it. Default: the one a new message starts with |
+| `-a`, `--attach PATH` | A file to attach, sent with its name and a type from its extension; repeat for more |
+
+- The account that owns the From address sends it, through its own SMTP,
+  and the Sent copy is kept as for a message written in Mail (none when
+  the server files one itself, as Gmail does). Mail's window, and any
+  message being written in it, is left alone: no toast, no new row until
+  the list next refreshes.
+- The reply comes once the server has taken the message. Its refusal is
+  the error, as Mail would show it: `<address> was refused by the mail
+  server — 5.1.1 …`, `Connection error: …`.
+- Refused before sending: `Mail has no address to send from (Settings →
+  Mail)`; `mail is not set up` (Mail has not had its settings yet);
+  `<address> is not one of Mail's addresses: …`;
+  `give the message as --body or --body-file`;
+  `can't attach <path>: …`; `can't read the body from <path>: …`.
+- There is no confirm: anything that can reach the call socket can send
+  as you ([D3](../open-questions.md#d3--which-call-plane-methods-need-a-human-confirm-p1)).
+  Over MCP the tool is `mail_send`; its `attach` is one path.
 
 ## MCP (`solactl mcp`)
 

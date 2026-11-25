@@ -226,11 +226,12 @@ right rail is the live catalog.
 | `browser` | `sola-browser` | While the **Browser** runs | `tabs`, `tab.open`, `tab.close`, `tab.focus`, `goto`, `back`, `forward`, `reload`, `stop`, `find.page`, `snapshot`, `find`, `click`, `hover`, `key`, `scroll`, `type`, `fill`, `get`, `links`, `select`, `wait`, `screenshot` |
 | `design` | `sola-design` | While **Design** runs | `project.list`, `window.navigate`, `open`, `canvas.new`, `canvas.close`, `status`, `share`, `share.rotate`, `selection`, `view`, `wait`, `reload`, `screenshot`, `pdf`, `inspect` |
 | `vault` | `sola-vaultd` | While the vault service runs | `status`, `lock`, `sync`, `open`; none returns an item or a value ([Vault](sola-vault.md#nothing-secret-leaves-the-socket)) |
+| `mail` | `sola-mail` | While **Mail** runs | `send`, `open` |
 
 The compositor and desk owners belong to services PID 1 keeps running,
 and so does `vault`: Oath runs `sola-vaultd` as `svc:sola-vault`.
 `sola-botsd` ships with Sola, but Oath runs no service for it, so `bots`
-is present only while you run it. The other three exist only while their
+is present only while you run it. The other four exist only while their
 application runs; the plane does not start it for you. Every method and
 flag is in [solactl](solactl.md).
 

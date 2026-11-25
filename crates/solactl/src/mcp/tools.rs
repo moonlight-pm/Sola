@@ -172,8 +172,17 @@ fn resolve_paths(spec: &MethodSpec, params: &mut Value) {
         return;
     };
     for a in spec.args.iter().filter(|a| matches!(a.ty, ArgType::Path)) {
-        if let Some(Value::String(raw)) = map.get_mut(&a.name) {
-            *raw = dynamic::absolute_path(raw);
+        match map.get_mut(&a.name) {
+            Some(Value::String(raw)) => *raw = dynamic::absolute_path(raw),
+            Some(Value::Array(items)) => {
+                for raw in items.iter_mut().filter_map(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                }) {
+                    *raw = dynamic::absolute_path(raw);
+                }
+            }
+            _ => {}
         }
     }
 }
