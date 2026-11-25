@@ -33,8 +33,15 @@ pub struct Outgoing {
     pub replaces: Option<MailId>,
 }
 
-/// Submit over SMTP. Returns the raw RFC 5322 bytes for the Sent copy.
-pub fn send_mail(account: &Account, msg: &Outgoing) -> anyhow::Result<Vec<u8>> {
+/// A message the server accepted.
+pub struct Submitted {
+    /// The RFC 5322 bytes, for the Sent copy.
+    pub raw: Vec<u8>,
+    pub message_id: String,
+}
+
+/// Submit over SMTP.
+pub fn send_mail(account: &Account, msg: &Outgoing) -> anyhow::Result<Submitted> {
     let email = build_message(msg, false)?;
     let relay = if account.smtp_port == SMTPS_PORT {
         SmtpTransport::relay(&account.smtp_host)
@@ -54,7 +61,14 @@ pub fn send_mail(account: &Account, msg: &Outgoing) -> anyhow::Result<Vec<u8>> {
         .send(&email)
         .map_err(|e| anyhow::anyhow!(describe_failure(e.is_permanent(), &e.to_string(), msg)))?;
     debug!(to = msg.to.as_str(), "mail sent");
-    Ok(email.formatted())
+    Ok(Submitted {
+        message_id: email
+            .headers()
+            .get_raw("Message-ID")
+            .unwrap_or_default()
+            .to_string(),
+        raw: email.formatted(),
+    })
 }
 
 /// Build the message (no network). Drafts keep whatever the user typed in

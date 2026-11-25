@@ -165,6 +165,15 @@ no Undo or Redo.
   Move to Junk act on the selected message (the draft stays open); Reply
   and Forward replace an untouched draft or ask about an edited one.
 
+### From the command line
+
+While Mail is open, `solactl mail send` sends a message without the
+window: recipients, subject, the body (or a file with it), any From
+address of yours, and files to attach. It goes out as **Send** would, the
+Sent copy included, and answers once the server took it or with the
+server's refusal. Agents reach it the same way, or over MCP as
+`mail_send`. See [solactl § Mail](solactl.md#mail-solactl-mail).
+
 ### Erasing
 
 Junk and Trash have **Erase** in the bar (and Mailbox → **Erase Junk

@@ -233,7 +233,7 @@ fn params_from_args(spec: &MethodSpec, rest: &[&str]) -> Result<serde_json::Valu
         let tok = rest[i];
         if let Some(name) = tok.strip_prefix("--") {
             let (val, next) = flag_value(spec, name, rest, i)?;
-            map.insert(name.to_string(), val);
+            insert_flag(spec, &mut map, name, val);
             i = next;
             continue;
         }
@@ -248,7 +248,7 @@ fn params_from_args(spec: &MethodSpec, rest: &[&str]) -> Result<serde_json::Valu
                 .map(|a| a.name.as_str())
                 .ok_or_else(|| format!("unknown flag -{ch}"))?;
             let (val, next) = flag_value(spec, name, rest, i)?;
-            map.insert(name.to_string(), val);
+            insert_flag(spec, &mut map, name, val);
             i = next;
             continue;
         }
@@ -265,6 +265,26 @@ fn params_from_args(spec: &MethodSpec, rest: &[&str]) -> Result<serde_json::Valu
         return Err(format!("unexpected argument {tok}"));
     }
     Ok(serde_json::Value::Object(map))
+}
+
+/// A repeated path flag (`--attach a --attach b`) makes a list; any other
+/// repeated flag keeps its last value.
+fn insert_flag(
+    spec: &MethodSpec,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    val: serde_json::Value,
+) {
+    let is_path = spec.args.iter().any(|a| {
+        (a.name == name || a.long.as_deref() == Some(name)) && matches!(a.ty, ArgType::Path)
+    });
+    match map.get_mut(name) {
+        Some(serde_json::Value::Array(items)) if is_path => items.push(val),
+        Some(prev) if is_path => *prev = serde_json::Value::Array(vec![prev.take(), val]),
+        _ => {
+            map.insert(name.to_string(), val);
+        }
+    }
 }
 
 fn flag_value(
@@ -530,6 +550,40 @@ mod tests {
         assert_eq!(p["select"], true);
         assert_eq!(p["name"], "bg-test");
         assert_eq!(p["project"], "Illuno");
+    }
+
+    #[test]
+    fn a_repeated_path_flag_makes_a_list() {
+        let spec = MethodSpec {
+            name: "send".into(),
+            summary: String::new(),
+            args: vec![
+                ArgSpec {
+                    name: "attach".into(),
+                    long: Some("attach".into()),
+                    short: Some('a'),
+                    ty: ArgType::Path,
+                    required: false,
+                    help: String::new(),
+                },
+                ArgSpec {
+                    name: "to".into(),
+                    long: Some("to".into()),
+                    short: None,
+                    ty: ArgType::String,
+                    required: false,
+                    help: String::new(),
+                },
+            ],
+            timeout_ms: None,
+        };
+        let one = params_from_args(&spec, &["--attach", "/a"]).unwrap();
+        assert_eq!(one["attach"], "/a");
+        let three =
+            params_from_args(&spec, &["--attach", "/a", "-a", "/b", "--attach", "/c"]).unwrap();
+        assert_eq!(three["attach"], serde_json::json!(["/a", "/b", "/c"]));
+        let last = params_from_args(&spec, &["--to", "x", "--to", "y"]).unwrap();
+        assert_eq!(last["to"], "y");
     }
 
     #[test]

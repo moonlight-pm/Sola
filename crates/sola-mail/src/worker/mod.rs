@@ -12,7 +12,7 @@ mod read;
 mod send;
 mod write;
 
-pub use cmds::{Flag, LinkState, MailCmd, MailEvent, Op, Page};
+pub use cmds::{Flag, LinkState, MailCmd, MailEvent, Op, Page, SendBy};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
@@ -297,7 +297,7 @@ impl Coordinator {
                     );
                 }
             }
-            MailCmd::Send(msg) => self.send(msg),
+            MailCmd::Send(msg, by) => self.send(msg, by),
             MailCmd::SaveDraft(msg) => self.save_draft(msg),
             MailCmd::Shutdown => {}
         }
@@ -533,14 +533,14 @@ impl Coordinator {
 
     // ── Outgoing ──────────────────────────────────────────────────────
 
-    fn send(&self, msg: Outgoing) {
+    fn send(&self, msg: Outgoing, by: SendBy) {
         let Some(cfg) = &self.config else {
-            return fail(Op::Send, "mail is not set up");
+            return send::refused(by, "mail is not set up");
         };
         let smtp = smtp_for(cfg, &msg.from);
         if !smtp.can_send() {
-            return fail(
-                Op::Send,
+            return send::refused(
+                by,
                 &format!(
                     "no outgoing (SMTP) server is set up for {}",
                     msg.from.trim()
@@ -562,6 +562,7 @@ impl Coordinator {
                 smtp,
                 sent,
                 replaced,
+                by,
             },
             msg,
         );

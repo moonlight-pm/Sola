@@ -41,7 +41,7 @@ use crate::protocol::{
     Account, Folder, FolderRef, MailAttachment, MailId, MessageSummary, attachments,
 };
 use crate::snapshot::{self, Snapshot};
-use crate::worker::{Flag, LinkState, MailCmd, MailEvent, Op, Page};
+use crate::worker::{Flag, LinkState, MailCmd, MailEvent, Op, Page, SendBy};
 use chrome::Toast;
 use compose::{Compose, Edit, Field};
 use contacts::Contacts;
@@ -74,7 +74,8 @@ fn list_scroll_id() -> ScrollId {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Bus(Arc<Message>),
-    /// A call: `open` from Sola's opener (a `mailto:` link).
+    /// A call: `send` (`solactl mail send`), or `open` from Sola's opener
+    /// (a `mailto:` link).
     Call(sola_kit::sola_call::Incoming),
     Worker(MailEvent),
     WindowReady(Option<iced::window::Id>),
@@ -1235,6 +1236,10 @@ impl App {
     /// `open` from Sola's opener: a `mailto:` link becomes a new letter, in
     /// front.
     fn on_call(&mut self, inc: sola_kit::sola_call::Incoming) -> Task<Msg> {
+        if inc.method == crate::calls::SEND {
+            self.send_for_call(inc);
+            return Task::none();
+        }
         let Some(target) = sola_kit::opener::open_target(&inc) else {
             inc.reply.err(format!("unknown method {}", inc.method));
             return Task::none();
@@ -1252,6 +1257,28 @@ impl App {
             sola_kit::show_window(window_id);
         }
         self.start_compose(|app| compose::from_mailto(&link, app.default_from()))
+    }
+
+    /// `solactl mail send`: straight to the worker; the window and any
+    /// draft in it are left alone.
+    fn send_for_call(&self, inc: sola_kit::sola_call::Incoming) {
+        let mut identities = self.identities();
+        if identities.is_empty() {
+            identities.push(self.config.primary_from_address());
+            identities.retain(|s| !s.is_empty());
+        }
+        match crate::calls::outgoing(&inc.params, &identities) {
+            Ok(msg) => {
+                tracing::info!(
+                    from = msg.from.as_str(),
+                    to = msg.to.as_str(),
+                    attachments = msg.attachments.len(),
+                    "send: a message from a call"
+                );
+                mail_send(MailCmd::Send(msg, SendBy::Call(inc.reply)));
+            }
+            Err(e) => inc.reply.err(e),
+        }
     }
 
     fn start_compose(&mut self, make: impl FnOnce(&Self) -> compose::Draft) -> Task<Msg> {
@@ -1308,7 +1335,7 @@ impl App {
         }
         c.busy = Some(compose::Busy::Sending);
         c.confirm_discard = false;
-        mail_send(MailCmd::Send(c.outgoing()));
+        mail_send(MailCmd::Send(c.outgoing(), SendBy::Compose));
         Task::none()
     }
 
