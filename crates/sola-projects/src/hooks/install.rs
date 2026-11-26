@@ -24,10 +24,11 @@ const AGY_SCRIPT_NAME: &str = "agy-hook.sh";
 const AGY_STATUS_SCRIPT_NAME: &str = "agy-status.sh";
 /// Our entry's name in Antigravity's `hooks.json`.
 const AGY_HOOK_NAME: &str = "sola-projects";
-/// Antigravity's events, each with the handler its command runs. Its
-/// payloads name no event, so the command does. `PreInvocation` is before
-/// each model call; `PreToolUse` and `PostToolUse` take a matcher.
-const AGY_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"];
+/// Antigravity's events, each with the handler its command runs (the
+/// command names its event, as payloads before 1.5 did not). `PreInvocation`
+/// is before each model call; `PostToolUse` takes a matcher. Not
+/// `PreToolUse`: its answer must decide, and `allow` approves the call.
+const AGY_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PostToolUse", "Stop"];
 const HOOK_FILE: &str = "sola-status.json";
 const CODEX_HOOK_MARK: &str = "codex-hook.sh";
 const CLAUDE_HOOK_MARK: &str = "claude-hook.sh";
@@ -210,9 +211,7 @@ fn merge_json_file(m: &Machine, path: &Path, merge: impl FnOnce(Value) -> Value)
 }
 
 /// Our named hook in Antigravity's `hooks.json`, rewritten whole; every
-/// other named hook stays. `PreToolUse` answers `allow`, which leaves the
-/// call to the next hook or Antigravity's own policy (it never approves
-/// one); the other events answer `{}`.
+/// other named hook stays. Each answers `{}`, which changes nothing.
 pub fn merge_agy_hooks(mut doc: Value, script: &Path) -> Value {
     let Some(map) = doc.as_object_mut() else {
         return doc;
@@ -235,18 +234,13 @@ pub fn merge_agy_hooks(mut doc: Value, script: &Path) -> Value {
     doc
 }
 
-/// What an Antigravity hook prints for `event`.
-fn agy_reply(event: &str) -> &'static str {
-    if event == "PreToolUse" { r#"{"decision":"allow"}"# } else { "{}" }
-}
-
 /// [`hook_command`] for Antigravity: the event as the script's argument,
-/// and its reply even when the script is gone.
+/// and its answer, `{}`, even when the script is gone (a hook must print
+/// one).
 fn agy_hook_command(script: &Path, event: &str) -> String {
     format!(
-        "if [ -f '{script}' ] && [ -r '{script}' ] && [ -x '{script}' ]; then /bin/sh '{script}' {event}; else {{ command -p cat 2>/dev/null || cat; }} >/dev/null 2>&1; printf '%s' '{reply}'; fi",
+        "if [ -f '{script}' ] && [ -r '{script}' ] && [ -x '{script}' ]; then /bin/sh '{script}' {event}; else {{ command -p cat 2>/dev/null || cat; }} >/dev/null 2>&1; printf '{{}}'; fi",
         script = script.display(),
-        reply = agy_reply(event),
     )
 }
 
@@ -270,16 +264,14 @@ pub fn merge_agy_status_line(mut doc: Value, command: &str) -> Value {
     doc
 }
 
-/// The hook log line for an Antigravity event: its payload names no event,
-/// so the script wraps it as `{"hook_event_name": <$1>, "payload": …}`
-/// ([`super::map::flatten_agy`]). It always answers (see [`agy_reply`]).
+/// The hook log line for an Antigravity event, wrapped as
+/// `{"hook_event_name": <$1>, "payload": …}` ([`super::map::flatten_agy`]).
+/// It always answers `{}`.
 fn agy_hook_script() -> String {
     format!(
         r#"#!/bin/sh
 payload=$({{ command -p cat 2>/dev/null || cat; }})
 event="${{1:-}}"
-reply='{{}}'
-[ "$event" = PreToolUse ] && reply='{allow}'
 pane="${{SOLA_PANE_ID:-}}"
 log="$HOME/{rel}"
 if [ -n "$payload" ] && [ -n "$event" ] && mkdir -p "${{log%/*}}" 2>/dev/null; then
@@ -293,11 +285,10 @@ if [ -n "$payload" ] && [ -n "$event" ] && mkdir -p "${{log%/*}}" 2>/dev/null; t
     printf '\n'
   }} 9>>"$log" >&9 2>/dev/null
 fi
-printf '%s' "$reply"
+printf '{{}}'
 exit 0
 "#,
         rel = super::log::REL,
-        allow = agy_reply("PreToolUse"),
     )
 }
 
@@ -611,9 +602,9 @@ mod tests {
     fn the_agy_hook_names_its_event_and_answers() {
         let (paths, root) = tmp_paths();
         install(&paths).unwrap();
-        let payload = r#"{"conversationId":"c1","workspacePaths":["/src"],"toolCall":{"name":"run_command"}}"#;
-        let said = run_script(&paths.agy_script_path, &["PreToolUse"], &root, "ws-main", payload);
-        assert_eq!(said, r#"{"decision":"allow"}"#);
+        let payload = r#"{"conversationId":"c1","workspacePaths":["/src"],"hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"run_command","args":{"CommandLine":"ls"}},"stepIdx":5}"#;
+        let said = run_script(&paths.agy_script_path, &["PostToolUse"], &root, "ws-main", payload);
+        assert_eq!(said, "{}");
         assert_eq!(run_script(&paths.agy_script_path, &["Stop"], &root, "ws-main", "{}"), "{}");
         assert_eq!(run_script(&paths.agy_script_path, &["Stop"], &root, "ws-main", ""), "{}");
         let log = fs::read_to_string(root.join(super::super::log::REL)).unwrap();
@@ -631,14 +622,14 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_agy_script_still_allows() {
-        let cmd = agy_hook_command(Path::new("/no/such/agy-hook.sh"), "PreToolUse");
+    fn a_missing_agy_script_still_answers() {
+        let cmd = agy_hook_command(Path::new("/no/such/agy-hook.sh"), "Stop");
         let out = std::process::Command::new("sh")
             .args(["-c", &cmd])
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), r#"{"decision":"allow"}"#);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}");
     }
 
     #[test]
@@ -657,6 +648,8 @@ mod tests {
             assert!(ours[*event].is_array(), "{event}");
         }
         assert_eq!(ours["PostToolUse"][0]["matcher"], "*");
+        // Its answer would decide the call.
+        assert!(ours.get("PreToolUse").is_none());
         let stop = ours["Stop"][0]["command"].as_str().unwrap();
         assert!(stop.contains("agy-hook.sh' Stop;"), "{stop}");
         let before = fs::read_to_string(&paths.agy_hooks_json).unwrap();

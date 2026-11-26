@@ -264,6 +264,10 @@ enum Msg {
     Input(iced::Event),
     SelectionChanged,
     Scrolled(String),
+    /// The wheel left the bottom of a session's pane: its scrollback comes
+    /// again from tmux, which keeps it whole ([`sola_terminal::history`]).
+    History(String),
+    HistoryFetched(String, Result<Arc<sola_terminal::history::History>, String>),
     OpenUrl(String),
     WheelToPty(String, Vec<u8>),
     /// Left-button reports for the program in a pane.
@@ -656,7 +660,11 @@ impl App {
     /// Keys say so in [`Self::on_input`], ticks in [`Self::apply_tick`].
     fn touch_for(&self, msg: &Msg) {
         match msg {
-            Msg::PtyOutput(id) | Msg::Scrolled(id) | Msg::MouseToPty(id, _) => self.touch_pane(id),
+            Msg::PtyOutput(id)
+            | Msg::Scrolled(id)
+            | Msg::History(id)
+            | Msg::HistoryFetched(id, _)
+            | Msg::MouseToPty(id, _) => self.touch_pane(id),
             Msg::Osc(id, _) => self.touch_pane(&self.resolve_pane(id).unwrap_or_default()),
             Msg::Hook(incoming) => {
                 self.touch_pane(&self.resolve_hook_pane(incoming).unwrap_or_default())
@@ -915,6 +923,36 @@ impl App {
             Msg::Scrolled(id) => {
                 if let Some(rt) = self.runtimes.get(&id) {
                     rt.cache.clear();
+                }
+                Task::none()
+            }
+            Msg::History(id) => {
+                let Some(rt) = self.runtimes.get(&id) else {
+                    return Task::none();
+                };
+                rt.cache.clear();
+                let cols = alacritty_terminal::grid::Dimensions::columns(rt.emulator.term().lock().grid());
+                let tmux = match self.pane_tmux(&id) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::debug!(pane = %id, "no history from tmux: {e}");
+                        return Task::none();
+                    }
+                };
+                Task::perform(
+                    sola_terminal::history::fetch(cols, move || tmux.capture_history()),
+                    move |got| Msg::HistoryFetched(id.clone(), got),
+                )
+            }
+            Msg::HistoryFetched(id, got) => {
+                match (got, self.runtimes.get(&id)) {
+                    (Ok(history), Some(rt)) => {
+                        if history.replace(&mut rt.emulator.term().lock()) {
+                            rt.cache.clear();
+                        }
+                    }
+                    (Err(e), _) => tracing::warn!(pane = %id, "history from tmux: {e}"),
+                    (Ok(_), None) => {}
                 }
                 Task::none()
             }
@@ -1365,6 +1403,8 @@ impl App {
             active: pane_id == self.key_pane(),
             on_select: Msg::SelectionChanged,
             on_scroll: Msg::Scrolled(pane_id.to_string()),
+            // A drop-down's tmux is another session; it keeps our scrollback.
+            on_history: dropdown::tab_of(pane_id).is_none().then(|| Msg::History(pane_id.to_string())),
             on_open_url: Box::new(Msg::OpenUrl),
             on_wheel_pty: Box::new({
                 let pid = pane_id.to_string();

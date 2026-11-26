@@ -131,6 +131,10 @@ pub fn agent_from_name(name: &str) -> Option<&'static str> {
     if base == "grok" || base.starts_with("grok-") {
         return Some("grok");
     }
+    // `agy` is the command; it execs the binary, named `antigravity`.
+    if base == "antigravity" {
+        return Some("agy");
+    }
     for &agent in &AGENTS[1..] {
         if base == agent || base.starts_with(&format!("{agent}-")) {
             return Some(agent);
@@ -258,6 +262,11 @@ mod tests {
         assert_eq!(agent_from_name("codex"), Some("codex"));
         assert_eq!(agent_from_name("codex-0.50.0"), Some("codex"));
         assert_eq!(agent_from_name("/home/u/.local/bin/agy"), Some("agy"));
+        assert_eq!(agent_from_name("antigravity"), Some("agy"));
+        assert_eq!(
+            agent_from_name("/oath/store/pkg/antigravity-cli/live/libexec/antigravity-cli/antigravity"),
+            Some("agy")
+        );
         assert_eq!(agent_from_name("agent"), None);
         assert_eq!(agent_from_name("bash"), None);
         assert_eq!(AGENTS[0], "grok");

@@ -43,21 +43,23 @@ pub fn map_agy(payload: &Value) -> Option<MappedHook> {
 
 /// An Antigravity hook line's payload (`{"hook_event_name", "payload"}`,
 /// the event named by our hook's command) in the fields the others use:
-/// `conversationId` is the session, the first of `workspacePaths` the cwd,
-/// `toolCall` the tool, `lastUserInput` the prompt. A turn's first model
-/// call (`PreInvocation`, `invocationNum` 0) is its prompt's submission;
-/// a later one is work.
+/// `conversationId` is the session, `cwd` (else the first of
+/// `workspacePaths`) the cwd, `toolCall` the tool, `lastUserInput` the
+/// prompt. A turn's first model call (`PreInvocation`, `invocationNum` 0,
+/// or 1 if it counts from 1: a second claim by the same conversation is
+/// nothing) is its prompt's submission; a later one is work.
 pub fn flatten_agy(wrapped: &Value) -> Value {
     let p = &wrapped["payload"];
     let event = wrapped["hook_event_name"].as_str().unwrap_or_default();
     let event = match (event, p["invocationNum"].as_u64()) {
-        ("PreInvocation", Some(0)) => "UserPromptSubmit",
+        ("PreInvocation", Some(0 | 1)) => "UserPromptSubmit",
         (e, _) => e,
     };
+    let cwd = if p["cwd"].is_string() { &p["cwd"] } else { &p["workspacePaths"][0] };
     json!({
         "hook_event_name": event,
         "session_id": p["conversationId"],
-        "cwd": p["workspacePaths"][0],
+        "cwd": cwd,
         "prompt": p["lastUserInput"],
         "tool_name": p["toolCall"]["name"],
         "tool_input": p["toolCall"]["args"],
@@ -427,33 +429,42 @@ mod tests {
 
     #[test]
     fn agy_events_map() {
-        let base = json!({"conversationId": "c1", "workspacePaths": ["/src"], "lastUserInput": "fix it"});
+        let base = json!({
+            "conversationId": "c1",
+            "workspacePaths": ["/src"],
+            "cwd": "/src/sub",
+            "lastUserInput": "fix it",
+        });
         let start = agy("SessionStart", base.clone()).unwrap();
         assert!(start.claim && start.clear_turn && start.status.is_none());
         assert_eq!(start.session_id.as_deref(), Some("c1"));
-        let mut first = base.clone();
-        first["invocationNum"] = json!(0);
-        let turn = agy("PreInvocation", first).unwrap();
-        assert!(turn.claim, "a turn's first model call claims, as a prompt does");
-        assert_eq!(turn.status, Some(AgentStatus::Working));
-        assert_eq!(turn.prompt.as_deref(), Some("fix it"));
+        for n in [0, 1] {
+            let mut first = base.clone();
+            first["invocationNum"] = json!(n);
+            let turn = agy("PreInvocation", first).unwrap();
+            assert!(turn.claim, "a turn's first model call claims, as a prompt does");
+            assert_eq!(turn.status, Some(AgentStatus::Working));
+            assert_eq!(turn.prompt.as_deref(), Some("fix it"));
+        }
         let mut later = base.clone();
         later["invocationNum"] = json!(3);
         let work = agy("PreInvocation", later).unwrap();
         assert!(!work.claim);
         assert_eq!(work.status, Some(AgentStatus::Working));
         let mut tool = base.clone();
-        tool["toolCall"] = json!({"name": "run_command", "args": {"CommandLine": "ls"}});
-        let pre = agy("PreToolUse", tool.clone()).unwrap();
-        assert_eq!(pre.status, Some(AgentStatus::Working));
-        assert_eq!(pre.tool.as_deref(), Some("run_command"));
-        tool["toolCall"]["name"] = json!("ask_question");
-        assert_eq!(agy("PreToolUse", tool).unwrap().status, Some(AgentStatus::Waiting));
+        tool["toolCall"] = json!({"id": "t1", "name": "run_command", "args": {"CommandLine": "ls"}});
+        let post = agy("PostToolUse", tool).unwrap();
+        assert_eq!(post.status, Some(AgentStatus::Working));
+        assert_eq!(post.tool.as_deref(), Some("run_command"));
         let mut stop = base.clone();
-        stop["terminationReason"] = json!("model_stop");
+        stop["terminationReason"] = json!("NO_TOOL_CALL");
         assert_eq!(agy("Stop", stop).unwrap().status, Some(AgentStatus::Done));
         assert!(agy("PostInvocation", base.clone()).is_none());
         assert!(agy("", base).is_none());
+        let flat = flatten_agy(&json!({"hook_event_name": "Stop", "payload": {"workspacePaths": ["/w"]}}));
+        assert_eq!(flat["cwd"], "/w", "without cwd, the workspace");
+        let flat = flatten_agy(&json!({"hook_event_name": "Stop", "payload": {"cwd": "/c", "workspacePaths": ["/w"]}}));
+        assert_eq!(flat["cwd"], "/c");
     }
 
     #[test]

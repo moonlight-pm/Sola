@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn parses_an_agy_event() {
-        let body = br#"{"hook_event_name":"Stop","payload":{"conversationId":"c1","workspacePaths":["/src/app"],"terminationReason":"model_stop"}}"#;
+        let body = br#"{"hook_event_name":"Stop","payload":{"conversationId":"c1","workspacePaths":["/src"],"cwd":"/src/app","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true}}"#;
         let got = from_json(Some("pane-a".into()), Some("agy".into()), body)
             .unwrap()
             .unwrap();

@@ -690,16 +690,17 @@ fn line_is_codex_compacted(head: &[u8]) -> bool {
     s.contains(r#""type":"compacted""#) || s.contains(r#""type": "compacted""#)
 }
 
-/// True when `~/.claude/projects/*/<session_id>.jsonl` exists.
-/// Antigravity keeps conversation `id` in `brain/<id>/`.
+/// Antigravity keeps conversation `id` in `conversations/<id>.db`.
 pub fn agy_conversation_exists(m: &Machine, id: &str) -> bool {
     agy_conversation_exists_in(m, &m.agent_home(Agent::Agy), id)
 }
 
 fn agy_conversation_exists_in(m: &Machine, home: &Path, id: &str) -> bool {
-    is_session_id(id) && m.stat(&home.join("brain").join(id)).is_some_and(|e| e.dir)
+    is_session_id(id)
+        && m.stat(&home.join("conversations").join(format!("{id}.db"))).is_some_and(|e| !e.dir)
 }
 
+/// True when `~/.claude/projects/*/<session_id>.jsonl` exists.
 pub fn claude_session_exists(m: &Machine, session_id: &str) -> bool {
     find_claude_transcript(m, &m.agent_home(Agent::Claude), session_id).is_some()
 }
@@ -1166,18 +1167,18 @@ mod tests {
     }
 
     #[test]
-    fn an_agy_conversation_is_its_brain_folder() {
+    fn an_agy_conversation_is_its_database() {
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let home = std::env::temp_dir().join(format!("sola-agy-brain-{n}"));
-        std::fs::create_dir_all(home.join("brain/ec33ebf9")).unwrap();
-        std::fs::write(home.join("brain/a-file"), "").unwrap();
+        let home = std::env::temp_dir().join(format!("sola-agy-conversations-{n}"));
+        std::fs::create_dir_all(home.join("conversations/a-dir.db")).unwrap();
+        std::fs::write(home.join("conversations/ec33ebf9.db"), "").unwrap();
         assert!(agy_conversation_exists_in(&Machine::Local, &home, "ec33ebf9"));
         assert!(!agy_conversation_exists_in(&Machine::Local, &home, "missing"));
-        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "a-file"));
-        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "../brain"));
+        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "a-dir"));
+        assert!(!agy_conversation_exists_in(&Machine::Local, &home, "../conversations/ec33ebf9"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -46,6 +46,14 @@ impl PaneTmux {
         }
     }
 
+    /// Its history above the screen ([`sola_terminal::history`]).
+    pub(crate) fn capture_history(&self) -> Result<String, String> {
+        match self.machine.host() {
+            None => tmux::capture_history(&self.session),
+            Some(host) => rtmux::capture_history(host, &self.session),
+        }
+    }
+
     pub(crate) fn send_prompt(&self, text: &str, enter: bool) -> Result<(), String> {
         match self.machine.host() {
             None => tmux::send_prompt(&self.session, text, enter),

@@ -303,6 +303,7 @@ impl App {
             active: true,
             on_select: Msg::Redraw,
             on_scroll: Msg::Redraw,
+            on_history: None,
             // Nothing opens over the app: it would come up behind it.
             on_open_url: Box::new(|_| Msg::Ignore),
             on_wheel_pty: Box::new(Msg::ToPty),

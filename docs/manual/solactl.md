@@ -660,11 +660,12 @@ merged into `~/.claude/settings.json` and apply to the next Claude
 session. On start, Projects finds its existing Codex and Claude hook
 entries by script file name and rewrites them in place (status message
 "Sola Projects status"). Antigravity's hooks are an entry of Projects' own,
-`sola-projects`, in `~/.gemini/config/hooks.json` (the others there stay);
-its `PreToolUse` answers `allow`, which leaves each tool call to the next
-hook or Antigravity's own rules, never approving one. No Antigravity hook
-says when a tool waits on your confirmation; its status line does, and
-that is what marks such a session waiting. Its catalog, last status, and hook scripts live
+`sola-projects`, in `~/.gemini/config/hooks.json` (the others there stay):
+`SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop`, each answering
+`{}`. None is on `PreToolUse`, whose answer decides the call (`allow`
+approves it). No Antigravity hook says when a tool waits on your
+confirmation; its status line does, and that is what marks such a session
+waiting. Its catalog, last status, and hook scripts live
 in `~/.config/sola/projects/`.
 
 `session.set` sets a session's `--name` and `--title`; its id and its tmux

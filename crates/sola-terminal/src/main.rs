@@ -212,6 +212,10 @@ enum Msg {
     SelectionChanged,
     /// Local scrollback moved on this pane (PaneId).
     Scrolled(String),
+    /// The wheel left the bottom of this pane: its scrollback comes again
+    /// from tmux, which keeps it whole ([`sola_terminal::history`]).
+    History(String),
+    HistoryFetched(String, Result<std::sync::Arc<sola_terminal::history::History>, String>),
     /// Plain left-click on a URL; open it in sola-browser.
     OpenUrl(String),
     /// Mouse-wheel bytes destined for a pane's PTY (PaneId, encoded report),
@@ -442,6 +446,31 @@ impl App {
                 self.tabs.clear_pane_cache(&pane);
                 Task::none()
             }
+            Msg::History(pane) => {
+                self.tabs.clear_pane_cache(&pane);
+                let (Some(rt), Some(meta)) = (self.tabs.pane_runtime(&pane), self.tabs.pane_meta(&pane))
+                else {
+                    return Task::none();
+                };
+                let cols = alacritty_terminal::grid::Dimensions::columns(rt.emulator.term().lock().grid());
+                let session = meta.tmux_session.clone();
+                Task::perform(
+                    sola_terminal::history::fetch(cols, move || tmux::capture_history(&session)),
+                    move |got| Msg::HistoryFetched(pane.clone(), got),
+                )
+            }
+            Msg::HistoryFetched(pane, got) => {
+                match (got, self.tabs.pane_runtime(&pane)) {
+                    (Ok(history), Some(rt)) => {
+                        if history.replace(&mut rt.emulator.term().lock()) {
+                            self.tabs.clear_pane_cache(&pane);
+                        }
+                    }
+                    (Err(e), _) => tracing::warn!(pane = %pane, "history from tmux: {e}"),
+                    (Ok(_), None) => {}
+                }
+                Task::none()
+            }
             Msg::OpenUrl(uri) => {
                 links::open_url(&uri);
                 Task::none()
@@ -667,6 +696,7 @@ impl App {
                     active: pane_id == active_pane,
                     on_select: Msg::SelectionChanged,
                     on_scroll: Msg::Scrolled(pane_id.to_string()),
+                    on_history: Some(Msg::History(pane_id.to_string())),
                     on_open_url: Box::new(|uri| Msg::OpenUrl(uri)),
                     on_wheel_pty: Box::new({
                         let pid = pane_id.to_string();
