@@ -5,7 +5,8 @@
 //! marks and islands reach whichever computers have it open, whichever one
 //! started it (sessions anywhere, slice 2).
 //!
-//! One line per event: `<agent>\t<SOLA_PANE_ID>\t<base64 payload>`. A
+//! One line per event: `<agent>\t<SOLA_PANE_ID>\t<base64 payload>`
+//! (`gauge` / `gauge-agy` for Claude's / Antigravity's status line). A
 //! computer that looks at or dismisses a session's island appends
 //! `seen\t<id>\t`, and every other one lets that island go too. Past
 //! 8 MiB the script moves the log to `hooks.log.1` and starts a new one;
@@ -56,8 +57,15 @@ pub fn parse(line: &str, host: Option<&str>) -> Option<Event> {
     }
     let body = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
     let pane = (!pane.is_empty()).then(|| pane.to_string());
-    if agent == "gauge" {
-        let mut incoming = event::gauge_from_json(pane, &body)?;
+    // Status lines: `gauge` is Claude's (it came first), `gauge-agy`
+    // Antigravity's.
+    let gauge = match agent {
+        "gauge" => Some("claude"),
+        "gauge-agy" => Some("agy"),
+        _ => None,
+    };
+    if let Some(agent) = gauge {
+        let mut incoming = event::gauge_from_json(agent, pane, &body)?;
         incoming.host = host.map(str::to_string);
         return Some(Event::Hook(incoming));
     }

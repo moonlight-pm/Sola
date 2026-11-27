@@ -202,10 +202,15 @@ pub fn wait_timeout_secs(raw: Option<u64>) -> u64 {
     }
 }
 
-/// Spawn / exec first-class CLIs. OpenCode stays presence-only.
-pub const FIRST_CLASS: &[&str] = &["grok", "codex", "claude"];
+/// Spawn / exec first-class CLIs. OpenCode stays presence-only. `agy` is
+/// Antigravity's CLI.
+pub const FIRST_CLASS: &[&str] = &["grok", "codex", "claude", "agy"];
 
+/// The agent `name` means: its CLI's name, or `antigravity` for `agy`.
 pub fn canonical_agent(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("antigravity") {
+        return Some("agy");
+    }
     FIRST_CLASS
         .iter()
         .copied()
@@ -287,11 +292,18 @@ pub fn read_prompt(
     }
 }
 
+/// `agy` takes its first prompt as `-i` (`-p` would run it headless and
+/// exit); the others take it as an argument.
+fn prompt_flag(agent: &str) -> Option<&'static str> {
+    (agent == "agy").then_some("-i")
+}
+
 pub fn agent_argv(agent: &str, prompt: Option<&str>) -> Vec<String> {
     let mut args = vec![agent.to_string()];
     if let Some(p) = prompt {
         let p = p.trim();
         if !p.is_empty() {
+            args.extend(prompt_flag(agent).map(str::to_string));
             args.push(p.to_string());
         }
     }
@@ -308,9 +320,17 @@ pub fn claude_resume_argv(session_id: &str) -> Vec<String> {
     vec!["claude".into(), "--resume".into(), session_id.to_string()]
 }
 
+/// Resume a known Antigravity conversation after tmux was lost (reboot).
+pub fn agy_resume_argv(conversation_id: &str) -> Vec<String> {
+    vec!["agy".into(), "--conversation".into(), conversation_id.to_string()]
+}
+
 pub fn agent_shell_line(agent: &str, prompt: Option<&str>) -> String {
     match prompt {
-        Some(p) if !p.trim().is_empty() => format!("{agent} {}", shell_single_quote(p)),
+        Some(p) if !p.trim().is_empty() => {
+            let flag = prompt_flag(agent).map(|f| format!(" {f}")).unwrap_or_default();
+            format!("{agent}{flag} {}", shell_single_quote(p))
+        }
         _ => agent.to_string(),
     }
 }
@@ -363,7 +383,7 @@ pub fn first_class_agent(agent: Option<&str>) -> Result<Option<&'static str>, St
         Some(name) => match canonical_agent(name) {
             Some(a) => Ok(Some(a)),
             None => Err(format!(
-                "only grok, codex, and claude are first-class; other agents are presence-only (got {name})"
+                "only grok, codex, claude, and agy (antigravity) are first-class; other agents are presence-only (got {name})"
             )),
         },
     }
@@ -548,6 +568,20 @@ mod tests {
         assert_eq!(first_class_agent(Some("grok")).unwrap(), Some("grok"));
         assert_eq!(first_class_agent(Some("Codex")).unwrap(), Some("codex"));
         assert_eq!(first_class_agent(None).unwrap(), None);
+    }
+
+    #[test]
+    fn antigravity_is_agy_and_takes_its_prompt_as_dash_i() {
+        assert_eq!(first_class_agent(Some("agy")).unwrap(), Some("agy"));
+        assert_eq!(first_class_agent(Some("Antigravity")).unwrap(), Some("agy"));
+        assert!(is_first_class("agy"));
+        assert_eq!(agent_argv("agy", None), vec!["agy"]);
+        assert_eq!(agent_argv("agy", Some("go")), vec!["agy", "-i", "go"]);
+        assert_eq!(agent_shell_line("agy", None), "agy");
+        assert_eq!(agent_shell_line("agy", Some("it's")), "agy -i 'it'\\''s'");
+        assert_eq!(agy_resume_argv("c-1"), vec!["agy", "--conversation", "c-1"]);
+        assert_eq!(exec_agent(None, Some("agy")), Ok("agy"));
+        assert!(exec_agent(Some("claude"), Some("agy")).is_err());
     }
 
     #[test]

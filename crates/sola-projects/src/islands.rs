@@ -43,7 +43,16 @@ fn ask_for_tool(tool: &str, input: &Value) -> String {
             format!("wants to edit {name}")
         }
         "WebFetch" => format!("wants to fetch {}", field("url").unwrap_or_default()),
-        "AskUserQuestion" => question(input),
+        "AskUserQuestion" | "ask_question" => question(input),
+        // Antigravity's.
+        "run_command" => {
+            let command = field("CommandLine").unwrap_or_default();
+            format!("wants to run {}", first_line(&command))
+        }
+        "ask_permission" => match field("Reason").or_else(|| field("Action")) {
+            Some(why) => format!("asks: {}", first_line(&why)),
+            None => "asks permission".into(),
+        },
         _ => format!("wants to use {tool}"),
     }
 }

@@ -509,6 +509,11 @@ pub struct TermView<'a, Message> {
     /// offset (scrollback). `App` handles it the same way as `on_select` —
     /// clearing the geometry cache so the new viewport repaints.
     pub on_scroll: Message,
+    /// Emitted in place of `on_scroll` when the wheel leaves the bottom, for
+    /// a pane whose scrollback tmux keeps whole: `App` clears the cache as
+    /// for `on_scroll`, and refills the scrollback from tmux
+    /// ([`crate::history`]). `None`: scrollback is only our grid's.
+    pub on_history: Option<Message>,
     /// Builds the message that opens a URL in the default browser. Fired on a
     /// plain left-click (no drag) over a detected link.
     pub on_open_url: Box<dyn Fn(String) -> Message + 'a>,
@@ -907,9 +912,14 @@ impl<Message: Clone> canvas::Program<Message> for TermView<'_, Message> {
                         // `scroll_display` clamps to [0, history_size], so
                         // over-scrolling either end is a harmless no-op.
                         let mut term = self.term.lock();
+                        let leaving = n > 0 && term.grid().display_offset() == 0;
                         term.scroll_display(Scroll::Delta(n));
                         drop(term);
-                        Some(canvas::Action::publish(self.on_scroll.clone()).and_capture())
+                        let msg = match &self.on_history {
+                            Some(history) if leaving => history.clone(),
+                            _ => self.on_scroll.clone(),
+                        };
+                        Some(canvas::Action::publish(msg).and_capture())
                     }
                 }
             }
@@ -1695,6 +1705,7 @@ mod tests {
                 active: true,
                 on_select: Out::Selected,
                 on_scroll: Out::Other,
+                on_history: None,
                 on_open_url: Box::new(Out::Open),
                 on_wheel_pty: Box::new(|_| Out::Other),
                 on_mouse_pty: Box::new(Out::Pty),

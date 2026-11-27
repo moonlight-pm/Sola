@@ -7,6 +7,7 @@
 pub mod desk;
 pub mod emulator;
 pub mod extkeys;
+pub mod history;
 pub mod input;
 pub mod links;
 pub mod osc9999;

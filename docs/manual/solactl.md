@@ -475,7 +475,8 @@ iPhone app (SolaBot) spoke the old TCP API and cannot reach this one.
 Needs **Projects** running (owner `projects`, app id `sola-projects`).
 Fails if the app or `sola-call` is down; it does not launch a window.
 
-A **session** is a terminal (a shell, or an agent: Grok, Codex, Claude)
+A **session** is a terminal (a shell, or an agent: Grok, Codex, Claude,
+Antigravity)
 in a project. It is a tmux session on the computer it runs on, so it
 runs whether or not a window shows it. Every session starts in its
 project's folder; a project can have any number. A project is a folder in
@@ -494,7 +495,7 @@ Ctrl+V does: the agent reads the clipboard itself, of the computer it runs
 on, so a picture copied here reaches a session here. A shell gets nothing.
 
 Under its title, a session's window has a bar: its agent (Claude, Codex,
-Grok, or Shell) and model at the left; at the right its turns (prompts
+Grok, Antigravity, or Shell) and model at the left; at the right its turns (prompts
 you sent), compactions, and context (what its last request carried, in
 tokens; "of 272k" when the agent's files give its window). Claude's come
 from its transcript, Codex's from its rollout; Grok's files give only
@@ -509,7 +510,12 @@ line command (`~/.config/sola/projects/claude-status.sh`, or
 unless you have one of your own; it writes to the computer's hook log
 only when one of those figures changes, and prints nothing, so Claude's
 own status line stays empty. The figures come with Claude's next update
-of its status line (after a message). In Cinema the window shows only
+of its status line (after a message). An Antigravity session's bar comes
+from Antigravity's status line alone: its model, effort, and context as
+a percent of the window; no turns or compactions. Projects installs that
+command (`agy-status.sh`, beside Claude's) as the `statusLine` in
+`~/.gemini/antigravity-cli/settings.json`, stacked under Antigravity's
+own line, unless you have one of your own. In Cinema the window shows only
 the terminal.
 
 **A terminal to drop down.** The terminal button at the bar's right end,
@@ -649,9 +655,11 @@ stay. `--select` brings it up (as ⌘T does). When you spawn from a Projects
 pane, the parent defaults to `$SOLA_PANE_ID`; `--parent` takes a session,
 pane, or path.
 
-`--agent` is `grok`, `codex`, or `claude`. Other names are an error
+`--agent` is `grok`, `codex`, `claude`, or `agy` (Antigravity's CLI;
+`antigravity` means it too). Other names are an error
 (OpenCode is presence-only). `session.new` with `--prompt` and no
-`--agent` starts Grok. `session.exec` with no `--agent` sends to the agent
+`--agent` starts Grok; Antigravity takes the prompt as `agy -i`.
+`session.exec` with no `--agent` sends to the agent
 already running in the session (Grok starts when none is); naming another
 agent than the one running is an error, not a launch line typed into it.
 `--prompt` and `--prompt-file` are exclusive. The first Codex session may
@@ -659,7 +667,13 @@ need `/hooks` in its TUI to trust the Sola status hook. Claude hooks are
 merged into `~/.claude/settings.json` and apply to the next Claude
 session. On start, Projects finds its existing Codex and Claude hook
 entries by script file name and rewrites them in place (status message
-"Sola Projects status"). Its catalog, last status, and hook scripts live
+"Sola Projects status"). Antigravity's hooks are an entry of Projects' own,
+`sola-projects`, in `~/.gemini/config/hooks.json` (the others there stay):
+`SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop`, each answering
+`{}`. None is on `PreToolUse`, whose answer decides the call (`allow`
+approves it). No Antigravity hook says when a tool waits on your
+confirmation; its status line does, and that is what marks such a session
+waiting. Its catalog, last status, and hook scripts live
 in `~/.config/sola/projects/`.
 
 `session.set` sets a session's `--name` and `--title`; its id and its tmux
@@ -731,7 +745,8 @@ Sessions come back by themselves. Each has a record on the computer it
 runs on (`~/.config/sola/projects/sessions/<id>.json`: its project, name,
 title, folder, and the agent in it with that agent's session). Any session
 recorded there whose tmux is gone is made again, in its folder, with its
-agent resumed (`claude --resume`, `grok -r`) when its transcript is still
+agent resumed (`claude --resume`, `grok -r`, `agy --conversation`) when
+its transcript is still
 there, else a shell: when Projects starts, when any computer's Projects
 connects to that computer, and at boot (`sola-projects --restore`). A
 computer connecting to one with that boot restore has it run there, and

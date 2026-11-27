@@ -73,6 +73,14 @@ pub fn attach(
     ))
 }
 
+/// `session`'s history on `host` ([`crate::tmux::capture_history`]).
+pub fn capture_history(host: &str, session: &str) -> Result<String, String> {
+    let args = crate::tmux::history_args(&pane(session)?);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = tmux(host, session, &args, None)?;
+    Ok(crate::tmux::history_text(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// `session`'s screen and scrollback on `host` ([`crate::tmux::capture_scrollback`]).
 pub fn capture_scrollback(host: &str, session: &str) -> Result<String, String> {
     let out = tmux(host, session, &["capture-pane", "-t", &pane(session)?, "-p", "-S", "-"], None)?;

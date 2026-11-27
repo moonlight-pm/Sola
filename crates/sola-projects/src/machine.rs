@@ -35,12 +35,17 @@ pub struct Remote {
     pub claude_home: PathBuf,
 }
 
+/// Antigravity's CLI keeps its conversations here, under the home.
+pub const AGY_HOME: &str = ".gemini/antigravity-cli";
+
 /// An agent whose sessions Projects reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
     Grok,
     Codex,
     Claude,
+    /// Antigravity's CLI: `~/.gemini/antigravity-cli` (nothing moves it).
+    Agy,
 }
 
 /// A folder's entry. `name` is the file name, or the path below the folder
@@ -111,19 +116,23 @@ impl Machine {
                 Agent::Grok => r.grok_home.clone(),
                 Agent::Codex => r.codex_home.clone(),
                 Agent::Claude => r.claude_home.clone(),
+                Agent::Agy => r.home.join(AGY_HOME),
             },
             Machine::Local => {
+                let home = || {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                };
                 let (var, dir) = match agent {
                     Agent::Grok => ("GROK_HOME", ".grok"),
                     Agent::Codex => ("CODEX_HOME", ".codex"),
                     Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+                    Agent::Agy => return home().join(AGY_HOME),
                 };
-                std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(dir)
-                })
+                std::env::var_os(var)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home().join(dir))
             }
         }
     }

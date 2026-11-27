@@ -51,6 +51,14 @@ Hold Shift to select with the terminal's own selection instead. A program can
 also copy to the clipboard with OSC 52, which is how it copies from another
 computer over ssh; no program can read the clipboard that way.
 
+In Terminal and Projects, the wheel scrolls back through what scrolled off
+the top. When it leaves the bottom, that scrollback comes again from the
+session's tmux (over ssh for a session on another computer). tmux keeps
+every line; the window does not get every line as it scrolls by: when a
+program writes more than a screen at once, as Antigravity does when it
+reprints its conversation, tmux repaints the screen and the lines between
+reach only its own history.
+
 The notes are kept in the repository beside this manual and are not part
 of the page: they describe each application's keys, menus, and files in
 detail, and change as often as the applications do.

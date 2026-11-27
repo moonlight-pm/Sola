@@ -382,6 +382,36 @@ pub fn rename_session(from: &str, to: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// tmux's history of `session`'s pane, above its screen: `capture-pane -e`
+/// lines, colors kept ([`crate::history`]).
+pub fn capture_history(session: &str) -> Result<String, String> {
+    let output = tmux_cmd()
+        .args(history_args(&pane_target(session)))
+        .output()
+        .map_err(|e| format!("tmux capture-pane failed: {e}"))?;
+    if !output.status.success() {
+        return Err(tmux_fail("capture-pane", &output));
+    }
+    Ok(history_text(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// One tmux command line, so the two agree: the history's size, then its
+/// lines. `-E -1` is the line above the screen; with no history, tmux
+/// prints a screen line for it, so the size says whether there is any.
+pub fn history_args(target: &str) -> Vec<String> {
+    let mut args = vec!["display-message", "-p", "-t", target, "#{history_size}", ";"];
+    args.extend(["capture-pane", "-p", "-e", "-S", "-", "-E", "-1", "-t", target]);
+    args.into_iter().map(String::from).collect()
+}
+
+/// The lines of [`history_args`]' output: none when tmux has no history.
+pub fn history_text(out: &str) -> String {
+    match out.split_once('\n') {
+        Some((size, lines)) if size.trim().parse::<usize>().is_ok_and(|n| n > 0) => lines.to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn capture_scrollback(session: &str) -> Result<String, String> {
     let output = tmux_cmd()
         .args(["capture-pane", "-t", &pane_target(session), "-p", "-S", "-"])
@@ -754,6 +784,16 @@ mod tests {
         assert_eq!(session_target("sws-ws-foo-p"), "=sws-ws-foo-p");
         assert_eq!(session_target("=sws-ws-foo:"), "=sws-ws-foo");
         // tmux treats `=` as exact; without it, `sws-ws-foo` matches `sws-ws-foo-p`.
+    }
+
+    #[test]
+    fn history_text_is_none_without_a_history() {
+        assert_eq!(history_text("0\n\n"), "");
+        assert_eq!(history_text("2\na\nb\n"), "a\nb\n");
+        assert_eq!(history_text(""), "");
+        let args = history_args("=s:");
+        assert_eq!(args[5], ";");
+        assert_eq!(args.iter().filter(|a| *a == "=s:").count(), 2);
     }
 
     #[test]

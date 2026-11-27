@@ -55,7 +55,7 @@ pub fn methods() -> Vec<MethodSpec> {
                 req_s("project", Some('p'), "Project id or name"),
                 opt_s("name", Some('n'), "Session name, unique in its project here (default: the next number)"),
                 opt_s("title", None, "Label (default: name)"),
-                opt_s("agent", Some('a'), "grok, codex, or claude"),
+                opt_s("agent", Some('a'), "grok, codex, claude, or agy (antigravity)"),
                 opt_s("prompt", None, "First-turn prompt (implies grok)"),
                 opt(
                     "prompt-file",
@@ -93,13 +93,13 @@ pub fn methods() -> Vec<MethodSpec> {
         ),
         method_ms(
             "session.exec",
-            "Start or brief Grok, Codex, or Claude in an existing session",
+            "Start or brief Grok, Codex, Claude, or Antigravity in an existing session",
             &[
                 req_s("session", Some('s'), "Session id or name"),
                 opt_s(
                     "agent",
                     Some('a'),
-                    "grok, codex, or claude (default: the one running there, else grok)",
+                    "grok, codex, claude, or agy (default: the one running there, else grok)",
                 ),
                 opt_s("prompt", None, "Prompt to send or pass as argv"),
                 opt(
