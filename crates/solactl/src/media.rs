@@ -119,10 +119,10 @@ fn mpris(cmd: PlayerCmd) -> i32 {
         }
     };
 
-    // Build a proxy for every controllable MPRIS player, then prefer one
-    // that is actually Playing — so play/pause hits the audible player even
-    // when several are registered — else fall back to the first found.
-    let mut candidates: Vec<(PlayerProxyBlocking, bool)> = Vec::new();
+    // Every controllable MPRIS player with its PlaybackStatus; `choose`
+    // picks the one to act on.
+    let mut players: Vec<PlayerProxyBlocking> = Vec::new();
+    let mut status: Vec<(String, String)> = Vec::new();
     for name in names {
         let name = name.as_str();
         if !name.starts_with("org.mpris.MediaPlayer2.") {
@@ -136,20 +136,19 @@ fn mpris(cmd: PlayerCmd) -> i32 {
             Err(_) => continue,
         };
         if proxy.can_control().unwrap_or(false) {
-            let playing = proxy
-                .playback_status()
-                .map(|s| s == "Playing")
-                .unwrap_or(false);
-            candidates.push((proxy, playing));
+            status.push((name.to_owned(), proxy.playback_status().unwrap_or_default()));
+            players.push(proxy);
         }
     }
 
-    let Some((player, _)) = candidates.iter().find(|(_, playing)| *playing).or_else(|| candidates.first())
-    else {
+    let last = std::fs::read_to_string(last_paused_path()).ok();
+    let Some(i) = choose(&status, last.as_deref().map(str::trim)) else {
         // No controllable player present — a no-op, not an error.
         eprintln!("solactl media: no MPRIS player available");
         return 0;
     };
+    let (player, name) = (&players[i], &status[i].0);
+    let pausing = matches!(cmd, PlayerCmd::PlayPause) && status[i].1 == "Playing";
 
     let res = match cmd {
         PlayerCmd::PlayPause => player.play_pause(),
@@ -170,5 +169,81 @@ fn mpris(cmd: PlayerCmd) -> i32 {
         eprintln!("solactl media: player command failed: {e}");
         return 3;
     }
+    if pausing {
+        remember_paused(name);
+    }
     0
+}
+
+/// Which player a transport key acts on: the one playing; else the one
+/// this key last paused, while it is still paused; else any paused one;
+/// else the first. A stopped player (a browser engine with nothing
+/// playing) comes last, so play-pause resumes what it paused. `players`
+/// is (bus name, PlaybackStatus) in the bus's order, which is arbitrary.
+fn choose(players: &[(String, String)], last: Option<&str>) -> Option<usize> {
+    let with = |want: &str| players.iter().position(|(_, s)| s == want);
+    with("Playing")
+        .or_else(|| {
+            players
+                .iter()
+                .position(|(n, s)| s == "Paused" && Some(n.as_str()) == last)
+        })
+        .or_else(|| with("Paused"))
+        .or(if players.is_empty() { None } else { Some(0) })
+}
+
+/// The player play-pause last paused, kept for the next press (each
+/// press is a new `solactl`): `$XDG_RUNTIME_DIR/sola/media-paused`.
+fn last_paused_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sola/media-paused")
+}
+
+fn remember_paused(name: &str) {
+    let path = last_paused_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, name) {
+        eprintln!("solactl media: remember {name} in {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose;
+
+    fn players(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(n, s)| (n.to_string(), s.to_string())).collect()
+    }
+
+    #[test]
+    fn playing_wins() {
+        let p = players(&[("a", "Stopped"), ("b", "Paused"), ("c", "Playing")]);
+        assert_eq!(choose(&p, Some("b")), Some(2));
+    }
+
+    #[test]
+    fn paused_before_stopped() {
+        // The case behind "unpause never works": a stopped engine listed
+        // first took the press meant for the paused video.
+        let p = players(&[("stopped", "Stopped"), ("video", "Paused")]);
+        assert_eq!(choose(&p, None), Some(1));
+    }
+
+    #[test]
+    fn the_one_it_paused_among_paused() {
+        let p = players(&[("old", "Paused"), ("video", "Paused")]);
+        assert_eq!(choose(&p, Some("video")), Some(1));
+        assert_eq!(choose(&p, Some("gone")), Some(0));
+    }
+
+    #[test]
+    fn first_when_none_playing_or_paused() {
+        let p = players(&[("a", "Stopped"), ("b", "")]);
+        assert_eq!(choose(&p, Some("b")), Some(0));
+        assert_eq!(choose(&[], None), None);
+    }
 }

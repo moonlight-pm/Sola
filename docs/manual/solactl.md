@@ -1360,7 +1360,7 @@ The Shell runs this for the media keys; it works from a terminal too.
 
 | Action | Does |
 |---|---|
-| `play-pause`, `next`, `prev` | Acts on an MPRIS player on the session D-Bus: one that is playing, else the first that can be controlled. `next` and `prev` do nothing when the player says it cannot |
+| `play-pause`, `next`, `prev` | Acts on an MPRIS player on the session D-Bus: the one playing; else the one `play-pause` last paused, if it is still paused; else any paused one; else the first that can be controlled. So a second press resumes what the first paused, whichever browser or app it is in. `next` and `prev` do nothing when the player says it cannot |
 | `mute` | Toggles mute on the default audio sink (`wpctl`) |
 | `vol-up` | Raises the default sink by 5%, capped at 100% |
 | `vol-down` | Lowers the default sink by 5% |
