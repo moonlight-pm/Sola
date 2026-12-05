@@ -188,9 +188,6 @@ or `webcal://` ICS feed (public holidays, school calendars, …).
 
 ## Limits
 
-- **t**, **n**, **1**–**3**, and the arrow keys act even while you type
-  in a field: an **n** typed in an event's title starts a new, empty
-  event in its place.
 - No replies to invites (accept / decline), and no adding a whole
   repeating series from a file.
 - No provider alarms (Google, iCloud, CalDAV), no feeds that need a

@@ -178,7 +178,12 @@ pub enum Msg {
     OpenUrl(String),
     Refresh,
     DismissToast { generation: u64 },
-    KeyPressed(keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
+    KeyPressed {
+        key: keyboard::Key,
+        physical: keyboard::key::Physical,
+        mods: keyboard::Modifiers,
+        captured: bool,
+    },
     Tick,
     SidebarPress,
     InspectorPress,
@@ -259,13 +264,18 @@ impl App {
             bridge::subscription().map(Msg::Worker),
             crate::instance::subscription().map(Msg::OpenFiles),
             iced::time::every(Duration::from_secs(5)).map(|_| Msg::Tick),
-            event::listen_with(|event, _status, _id| match event {
+            event::listen_with(|event, status, _id| match event {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     physical_key,
                     modifiers,
                     ..
-                }) => Some(Msg::KeyPressed(key, physical_key, modifiers)),
+                }) => Some(Msg::KeyPressed {
+                    key,
+                    physical: physical_key,
+                    mods: modifiers,
+                    captured: status == event::Status::Captured,
+                }),
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Msg::CursorMoved(position.x))
                 }
@@ -365,12 +375,14 @@ impl App {
             }
             Msg::NewEvent => {
                 self.pane = Pane::Draft(self.new_draft(self.cursor));
-                Task::none()
+                self.cal_picker_open = false;
+                iced::widget::operation::focus(draft_title_id())
             }
             Msg::NewOn(day) => {
                 self.cursor = day;
                 self.pane = Pane::Draft(self.new_draft(day));
-                Task::none()
+                self.cal_picker_open = false;
+                iced::widget::operation::focus(draft_title_id())
             }
             Msg::ToggleCal(id) => {
                 if let Some(cal) = self.store.calendars.iter_mut().find(|c| c.id == id) {
@@ -470,7 +482,12 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::KeyPressed(key, physical, mods) => self.on_key(key, physical, mods),
+            Msg::KeyPressed {
+                key,
+                physical,
+                mods,
+                captured,
+            } => self.on_key(key, physical, mods, captured),
             Msg::SidebarPress => {
                 self.dragging_sidebar = true;
                 Task::none()
@@ -729,13 +746,38 @@ impl App {
         }
     }
 
+    /// `captured`: a focused widget (an event field, calendar rename, colour
+    /// picker field) already used the key — board shortcuts must not fire then.
     fn on_key(
         &mut self,
         key: keyboard::Key,
         physical: keyboard::key::Physical,
         mods: keyboard::Modifiers,
+        captured: bool,
     ) -> Task<Msg> {
-        if mods.command() {
+        if mods.control() || mods.alt() || mods.logo() {
+            return Task::none();
+        }
+        if matches!(key.as_ref(), keyboard::Key::Named(NamedKey::Escape)) {
+            if self.color_picker.is_some() {
+                self.color_picker = None;
+                return Task::none();
+            }
+            if self.renaming.is_some() {
+                self.renaming = None;
+                return Task::none();
+            }
+            if self.cal_picker_open {
+                self.cal_picker_open = false;
+                return Task::none();
+            }
+            return self.update(Msg::ClosePane);
+        }
+        if captured
+            || self.renaming.is_some()
+            || self.color_picker.is_some()
+            || self.cal_picker_open
+        {
             return Task::none();
         }
         // A menu item's key as it is now (Month 1, Week 2, Day 3, Today T),
@@ -745,19 +787,17 @@ impl App {
         if let Some(id) = item {
             return self.on_menu(&id);
         }
+        if mods.shift() {
+            return Task::none();
+        }
         match key.as_ref() {
-            keyboard::Key::Character("n") => self.update(Msg::NewEvent),
+            keyboard::Key::Character("n")
+                if !matches!(&self.pane, Pane::Draft(d) if d.original_id.is_none()) =>
+            {
+                self.update(Msg::NewEvent)
+            }
             keyboard::Key::Named(NamedKey::ArrowLeft) => self.update(Msg::Prev),
             keyboard::Key::Named(NamedKey::ArrowRight) => self.update(Msg::Next),
-            keyboard::Key::Named(NamedKey::Escape) => {
-                if self.renaming.is_some() || self.color_picker.is_some() {
-                    self.renaming = None;
-                    self.color_picker = None;
-                    Task::none()
-                } else {
-                    self.update(Msg::ClosePane)
-                }
-            }
             _ => Task::none(),
         }
     }
@@ -1348,6 +1388,7 @@ impl App {
 
     fn view_draft_edit<'a>(&'a self, d: &'a Draft) -> Element<'a, Msg> {
         let title = text_input("New Event", &d.title)
+            .id(draft_title_id())
             .size(18)
             .font(fonts::display())
             .line_height(iced::widget::text::LineHeight::Relative(1.2))
@@ -1686,6 +1727,10 @@ fn draft_when_line(d: &Draft) -> String {
 
 fn cal_rename_id() -> iced::widget::Id {
     iced::widget::Id::new("calendar-rename")
+}
+
+fn draft_title_id() -> iced::widget::Id {
+    iced::widget::Id::new("calendar-draft-title")
 }
 
 fn remind_section<'a>(d: &'a Draft) -> Element<'a, Msg> {
@@ -2029,5 +2074,166 @@ mod config_tests {
         assert_eq!(applied(&cmds), 0);
         let _ = app.on_bus(&from("sola-settings"));
         assert_eq!(applied(&cmds), 1);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use iced::keyboard::key::{Code, Physical};
+    use sola_bus::topics::{AppMenuPayload, MenuDefinition, MenuItem};
+    use sola_core::KeyCode;
+
+    fn install_view_menu() {
+        let item = |id: &str, key: sola_core::KeyChord| MenuItem::Action {
+            id: id.into(),
+            label: id.into(),
+            shortcut: Some(key),
+            disabled: false,
+            checked: false,
+        };
+        sola_kit::menu::publish(AppMenuPayload {
+            app_id: APP_ID.into(),
+            menus: vec![MenuDefinition {
+                label: "View".into(),
+                items: vec![
+                    item("view_month", KeyCode::KEY_1.chord()),
+                    item("view_week", KeyCode::KEY_2.chord()),
+                    item("view_day", KeyCode::KEY_3.chord()),
+                    item("today", KeyCode::T.chord()),
+                ],
+            }],
+        });
+    }
+
+    fn press(
+        app: &mut App,
+        key: keyboard::Key,
+        code: Code,
+        mods: keyboard::Modifiers,
+        captured: bool,
+    ) {
+        let _ = app.on_key(key, Physical::Code(code), mods, captured);
+    }
+
+    #[test]
+    fn typing_in_a_field_does_not_trigger_board_shortcuts() {
+        install_view_menu();
+        let mut app = App::default();
+        let start = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        app.cursor = start;
+        app.settings.view = View::Month;
+        let _ = app.update(Msg::NewEvent);
+        let _ = app.update(Msg::DraftTitle("Din".into()));
+
+        // Typing 'n', 't', '2', '3', or moving the caret with arrows inside a
+        // focused field (captured = true) must leave the draft, view and date alone.
+        press(&mut app, keyboard::Key::Character("n".into()), Code::KeyN, keyboard::Modifiers::empty(), true);
+        press(&mut app, keyboard::Key::Character("t".into()), Code::KeyT, keyboard::Modifiers::empty(), true);
+        press(&mut app, keyboard::Key::Character("2".into()), Code::Digit2, keyboard::Modifiers::empty(), true);
+        press(&mut app, keyboard::Key::Character("3".into()), Code::Digit3, keyboard::Modifiers::empty(), true);
+        press(&mut app, keyboard::Key::Named(NamedKey::ArrowLeft), Code::ArrowLeft, keyboard::Modifiers::empty(), true);
+        press(&mut app, keyboard::Key::Named(NamedKey::ArrowRight), Code::ArrowRight, keyboard::Modifiers::empty(), true);
+
+        match &app.pane {
+            Pane::Draft(d) => assert_eq!(d.title, "Din", "draft must not be reset"),
+            Pane::Day(_) => panic!("draft must stay open"),
+        }
+        assert_eq!(app.settings.view, View::Month);
+        assert_eq!(app.cursor, start);
+    }
+
+    #[test]
+    fn bare_shortcuts_work_when_no_field_captures_the_key() {
+        install_view_menu();
+        let mut app = App::default();
+        let start = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        app.cursor = start;
+        app.pane = Pane::Day(start);
+        app.settings.view = View::Month;
+
+        press(&mut app, keyboard::Key::Character("2".into()), Code::Digit2, keyboard::Modifiers::empty(), false);
+        assert_eq!(app.settings.view, View::Week);
+
+        press(&mut app, keyboard::Key::Character("3".into()), Code::Digit3, keyboard::Modifiers::empty(), false);
+        assert_eq!(app.settings.view, View::Day);
+
+        press(&mut app, keyboard::Key::Named(NamedKey::ArrowRight), Code::ArrowRight, keyboard::Modifiers::empty(), false);
+        assert_eq!(app.cursor, NaiveDate::from_ymd_opt(2026, 6, 16).unwrap());
+
+        press(&mut app, keyboard::Key::Named(NamedKey::ArrowLeft), Code::ArrowLeft, keyboard::Modifiers::empty(), false);
+        assert_eq!(app.cursor, start);
+
+        press(&mut app, keyboard::Key::Character("t".into()), Code::KeyT, keyboard::Modifiers::empty(), false);
+        assert_eq!(app.cursor, today());
+
+        press(&mut app, keyboard::Key::Character("n".into()), Code::KeyN, keyboard::Modifiers::empty(), false);
+        assert!(matches!(app.pane, Pane::Draft(ref d) if d.original_id.is_none()));
+    }
+
+    #[test]
+    fn bare_n_does_not_wipe_an_open_unsaved_draft_even_when_unfocused() {
+        let mut app = App::default();
+        let _ = app.update(Msg::NewEvent);
+        let _ = app.update(Msg::DraftTitle("Dentist".into()));
+
+        press(&mut app, keyboard::Key::Character("n".into()), Code::KeyN, keyboard::Modifiers::empty(), false);
+        match &app.pane {
+            Pane::Draft(d) => assert_eq!(d.title, "Dentist"),
+            Pane::Day(_) => panic!("draft must stay open"),
+        }
+    }
+
+    #[test]
+    fn modifiers_and_popovers_block_board_shortcuts() {
+        install_view_menu();
+        let mut app = App::default();
+        let start = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        app.cursor = start;
+        app.pane = Pane::Day(start);
+
+        for mods in [
+            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::ALT,
+            keyboard::Modifiers::LOGO,
+            keyboard::Modifiers::SHIFT,
+        ] {
+            press(&mut app, keyboard::Key::Character("n".into()), Code::KeyN, mods, false);
+            press(&mut app, keyboard::Key::Named(NamedKey::ArrowRight), Code::ArrowRight, mods, false);
+        }
+        assert!(matches!(app.pane, Pane::Day(_)));
+        assert_eq!(app.cursor, start);
+
+        app.renaming = Some(("local".into(), "Work".into()));
+        press(&mut app, keyboard::Key::Character("n".into()), Code::KeyN, keyboard::Modifiers::empty(), false);
+        assert!(matches!(app.pane, Pane::Day(_)));
+    }
+
+    #[test]
+    fn escape_dismisses_one_layer_at_a_time_even_when_captured_by_a_field() {
+        let mut app = App::default();
+        let _ = app.update(Msg::NewEvent);
+        app.cal_picker_open = true;
+        app.renaming = Some(("local".into(), "Work".into()));
+        app.color_picker = Some(("local".into(), ColorPicker::new(Color::WHITE)));
+
+        // Color picker first (even when its hex input captured Escape).
+        press(&mut app, keyboard::Key::Named(NamedKey::Escape), Code::Escape, keyboard::Modifiers::empty(), true);
+        assert!(app.color_picker.is_none());
+        assert!(app.renaming.is_some());
+
+        // Rename next.
+        press(&mut app, keyboard::Key::Named(NamedKey::Escape), Code::Escape, keyboard::Modifiers::empty(), true);
+        assert!(app.renaming.is_none());
+        assert!(app.cal_picker_open);
+
+        // Calendar dropdown next.
+        press(&mut app, keyboard::Key::Named(NamedKey::Escape), Code::Escape, keyboard::Modifiers::empty(), false);
+        assert!(!app.cal_picker_open);
+        assert!(matches!(app.pane, Pane::Draft(_)));
+
+        // Finally the draft itself (even when title input captured Escape).
+        press(&mut app, keyboard::Key::Named(NamedKey::Escape), Code::Escape, keyboard::Modifiers::empty(), true);
+        assert!(matches!(app.pane, Pane::Day(_)));
     }
 }
