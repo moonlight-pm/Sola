@@ -144,6 +144,31 @@ Left, cheapest first:
 
 ---
 
+## BAR1: no process of ours maps a GPU buffer (2026-12-07)
+
+BAR1 is the window through which the CPU maps GPU memory: **256 MiB** on
+novus (`nvidia-smi -q`, "BAR1 Memory Usage"; no Resizable BAR). A dma-buf
+from `nvidia-drm` that a process `mmap`s is mapped through it. On
+2026-12-07 the desk froze twice when Chromium renderers mapped video
+frames that way and the driver (595.104.02) mapped one past the end of
+BAR1 (`CURRENT.md` has the kernel lines). The picture stops for every
+client and only a reboot clears it.
+
+- **Rule:** GPU buffers go to the compositor or to a GPU API; nothing of
+  ours maps one. CEF runs with `disable-gpu-memory-buffer-video-frames`
+  (`sola-browser` `cef/engine.rs`).
+- **Check:** with a video playing, no process has a mapped dma-buf:
+
+```bash
+for p in $(pgrep -x sola-browser); do sudo grep -c '/dmabuf:' /proc/$p/maps; done | sort -u   # 0
+nvidia-smi -q | grep -A3 'BAR1'                                                            # Used stays small
+```
+
+- **Not measured:** how much BAR1 the video frames took before the
+  freeze, and whether one large video or many small ones filled it.
+
+---
+
 ## Shipped
 
 | Mitigation | Where | Status |
