@@ -74,7 +74,7 @@ to another browser.
 
 | From | What happens |
 |------|--------------|
-| A link clicked in Terminal, Projects, Mail, Calendar, or Bots; `xdg-open` from any program | Sola's opener ([Opening links and files](session.md#opening-links-and-files)): a web link goes to Browser's `open` call, and with Browser not running the session starts it first, so it is tracked and comes back when the desk restarts |
+| A link clicked in Terminal, Projects, Mail, Calendar, or Bots; `open` or `xdg-open` from a terminal or any program | Sola's opener ([Opening links and files](session.md#opening-links-and-files)): a web link or PDF/HTML file goes to Browser's `open` call, and with Browser not running the session starts it first, so it is tracked and comes back when the desk restarts |
 | `solactl open <url>` | The same; an image path goes to Paint and an `.ics` file to Calendar instead |
 | The launcher's Browser field | The same |
 | Bus `OpenUrl` | A running Browser opens the page; the shell starts Browser only when it is not running |
@@ -85,8 +85,8 @@ or relative to the program that opens it) is opened as a `file://` URL.
 `SOLA_BROWSER` names another binary to start. If the binary is missing,
 the open fails.
 
-On Oath `/bin/xdg-open` is Sola's opener, so a program that opens a web
-page with `xdg-open` reaches Browser. A link in a page to a scheme Browser
+On Oath `/bin/open` and `/bin/xdg-open` are Sola's opener, so `open report.pdf`
+or a program that opens a web page with `xdg-open` reaches Browser. A link in a page to a scheme Browser
 does not load (`mailto:`, `claude-cli:`) goes to the app Sola keeps for it
 when you clicked it, and nowhere without a click.
 

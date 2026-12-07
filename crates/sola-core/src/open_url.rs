@@ -82,16 +82,36 @@ pub fn file_url_from_local_path(s: &str) -> Option<String> {
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
-        return Some(format!("file://{trimmed}"));
+        return Some(file_url(trimmed));
     }
     if trimmed.starts_with("./") || trimmed.starts_with("../") || path.is_file() {
         let abs = path
             .canonicalize()
             .ok()
             .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(path)))?;
-        return Some(format!("file://{}", abs.display()));
+        return Some(file_url(&abs.to_string_lossy()));
     }
     None
+}
+
+/// Format an absolute filesystem path as a `file://` URL, percent-encoding
+/// characters that would be parsed as URL syntax (`#`, `?`, `%`, spaces,
+/// controls, non-ASCII bytes).
+fn file_url(abs_path: &str) -> String {
+    let mut out = String::with_capacity("file://".len() + abs_path.len());
+    out.push_str("file://");
+    for &b in abs_path.as_bytes() {
+        if b <= 0x20
+            || b >= 0x7F
+            || matches!(b, b'%' | b'#' | b'?' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}')
+        {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
 }
 
 /// Path must match `sola-browser` `instance::chrome_sock_path`.
@@ -178,6 +198,10 @@ mod tests {
         assert_eq!(
             file_url_from_local_path("  /home/me/page.html  ").as_deref(),
             Some("file:///home/me/page.html")
+        );
+        assert_eq!(
+            file_url_from_local_path("/home/me/Invoice #1 (100%)?.pdf").as_deref(),
+            Some("file:///home/me/Invoice%20%231%20(100%25)%3F.pdf")
         );
     }
 

@@ -128,6 +128,9 @@ pub fn call(t: &Tool, arguments: Option<&Value>) -> Value {
         let mine = DESIGN_CANVAS.lock().ok().and_then(|c| c.clone());
         default_canvas(&t.spec.name, &mut params, mine);
     }
+    if t.spec.name == sola_open::OPEN_METHOD {
+        dynamic::resolve_open_target(&mut params);
+    }
     if let Err(e) = dynamic::apply_bot_policy(&t.owner, &t.spec.name, &params) {
         return error_result(&e);
     }

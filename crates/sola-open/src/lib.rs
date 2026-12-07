@@ -4,7 +4,7 @@
 //! Apps claim link schemes and file types ([`claims`]); you choose among
 //! them ([`defaults`]); [`resolve`] picks the handler and the target goes to
 //! it — a Sola app through its `open` method, a `.desktop` handler by its
-//! command. `/bin/xdg-open` and `/bin/x-www-browser` (this crate's
+//! command. `/bin/open`, `/bin/xdg-open`, and `/bin/x-www-browser` (this crate's
 //! binaries), `solactl open` and
 //! `sola_kit::open` all come here.
 

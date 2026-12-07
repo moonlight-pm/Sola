@@ -2,7 +2,12 @@
 name = "sola-open"
 version.workspace = true
 edition.workspace = true
-description = "Opening links and files: the handlers Sola keeps, and xdg-open"
+description = "Opening links and files: the handlers Sola keeps, open, and xdg-open"
+
+# What people type: opens files and links with the app Sola keeps for each.
+[[bin]]
+name = "open"
+path = "src/open.rs"
 
 [[bin]]
 name = "xdg-open"
