@@ -955,6 +955,18 @@ cef::wrap_app! {
                 let no_parallel_val = CefString::from("ParallelDownloading");
                 cmd.append_switch_with_value(Some(&no_parallel), Some(&no_parallel_val));
 
+                // A renderer copies each decoded video frame into a GPU
+                // buffer it maps itself: a dma-buf, which on NVIDIA is
+                // mapped through BAR1 (256 MiB on novus's 3090 Ti). On a
+                // page of autoplaying videos nvidia-drm 595.104.02 mapped
+                // one past the end of BAR1, the frame's pixels were written
+                // over the GPU's own memory, and the whole desk froze until
+                // a reboot (2026-12-07, twice). With this switch a frame
+                // goes to the GPU process as shared memory and is uploaded
+                // there, so no renderer maps a GPU buffer.
+                let k = CefString::from("disable-gpu-memory-buffer-video-frames");
+                cmd.append_switch(Some(&k));
+
                 // sola-design artboards never scroll by pointer, and a
                 // scrollbar steals layout width: a tall page laid out at
                 // its first 900 px viewport wrapped narrower and measured
