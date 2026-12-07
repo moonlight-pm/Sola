@@ -82,7 +82,7 @@ const fn app(name: &'static str, bins: &'static [&'static str], needs: &'static 
 pub fn crate_of(bin: &str) -> &str {
     match bin {
         "sola-botsd" => "sola-bots",
-        "xdg-open" | "x-www-browser" => "sola-open",
+        "open" | "xdg-open" | "x-www-browser" => "sola-open",
         "edit" => "sola-editor",
         other => other,
     }
@@ -128,8 +128,10 @@ pub const PACKAGES: &[Package] = &[
             "solactl",
             // The drop-down terminal the shell starts over a fullscreen app.
             "sola-dropdown",
-            // Sola's opener under the name every program calls (D14), and
-            // the one Rust's `webbrowser` crate calls instead.
+            // Sola's opener under the name people type (`open`), the name
+            // every program calls (`xdg-open`, D14), and the one Rust's
+            // `webbrowser` crate calls instead.
+            "open",
             "xdg-open",
             "x-www-browser",
         ],

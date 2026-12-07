@@ -209,6 +209,7 @@ mod tests {
         let s = sources(&[], vec![], ALL, vec![entry.clone()]);
         assert_eq!(resolve(&Kind::Scheme("claude-cli".into()), &s), Some(Handler::Desktop(entry)));
         assert_eq!(resolve(&Kind::Type("zip".into()), &s), None);
+        assert_eq!(resolve(&Kind::Type("pdf".into()), &s), Some(Handler::App("sola-browser".into())));
         assert_eq!(resolve(&Kind::Type("png".into()), &s), Some(Handler::App("sola-paint".into())));
     }
 

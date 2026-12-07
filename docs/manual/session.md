@@ -398,10 +398,10 @@ own single-instance handling.
 ## Opening links and files
 
 Every link or file Sola opens goes to the app Sola keeps for its scheme
-(`mailto:`) or its type (the extension: `.png`): a link clicked in
+(`mailto:`) or its type (the extension: `.png`, `.pdf`): a link clicked in
 Terminal, Projects, Mail or Calendar, a link the Browser does not load
 itself, the Browser's Open on a download, the Oath app's home link,
-`solactl open`, and on Oath `xdg-open` from any program (`gh auth login`,
+`open`, `solactl open`, and on Oath `xdg-open` from any program (`gh auth login`,
 `claude /login`, Steam). The library is `sola-open`
 ([spec](../specs/2026-10-31-sola-open-design.md)).
 
@@ -484,20 +484,26 @@ on the bus instead. A running Browser opens the page itself, as the active
 page with `activate`; when the Browser is not running, the shell starts it
 through `sola_core::open_url`.
 
-### xdg-open and solactl open
+### open, xdg-open, and solactl open
 
-On Oath, `pkg:sola` puts Sola's opener at `/bin/xdg-open`, so every
-program that calls xdg-open reaches the same handlers. `xdg-open
-<file|URL>` exits 0 when opened, 1 on a usage error, 2 when the file is
-not there, 3 when nothing opens it, and 4 when its handler failed;
-`--help` and `--version` print and exit 0. `solactl open <target>` does the
-same and exits 3 on any failure. `/bin/x-www-browser` is the same opener: the
-last name Rust's `webbrowser` crate tries, and it never calls `xdg-open`, so
-that is how a program built on it (`grok`'s MCP sign-in) reaches a browser.
+On Oath, `pkg:sola` puts Sola's opener at `/bin/open` and `/bin/xdg-open`
+(elsewhere `/opt/sola/bin/open` and `/opt/sola/bin/xdg-open`), so typing
+`open` in a terminal and any program calling `xdg-open` reach the same
+handlers. `open <file|URL>…` opens one or more targets in turn (`--` ends
+option parsing; `-h`, `--help`, and `--version` print and exit 0).
+`xdg-open <file|URL>` takes one target as xdg-utils specifies (`--help`,
+`--manual`, and `--version` print and exit 0). Both exit 0 when opened, 1
+on a usage error, 2 when the file is not there, 3 when nothing opens it,
+and 4 when its handler failed. `solactl open <target>` does the same for a
+single target and exits 3 on any failure. `/bin/x-www-browser` is the same
+opener: the last name Rust's `webbrowser` crate tries, and it never calls
+`xdg-open`, so that is how a program built on it (`grok`'s MCP sign-in)
+reaches a browser.
 
 ```bash
+open report.pdf
+open https://example.com ~/Pictures/shot.png
 xdg-open https://example.com
-xdg-open ~/Pictures/shot.png
 solactl open "mailto:someone@example.com?subject=Hello"
 ```
 

@@ -1263,29 +1263,18 @@ topic can be faked.
 solactl open URL|PATH
 ```
 
-Opens a URL or file in the Browser, an image in Paint, or an iCalendar
-file in Calendar. It does not go through MIME.
+Opens a URL or file with the app Sola keeps for its scheme or type
+([Opening links and files](session.md#opening-links-and-files)) — the same
+routing as `open` and `xdg-open`: Browser for `http(s)` links and HTML /
+PDF / SVG / text / JSON / XML files, Paint for raster images, Calendar for
+`.ics` files, Mail for `mailto:` links, Editor for source/config files, or
+a `.desktop` handler for an unclaimed scheme. Relative paths resolve
+against the caller's working directory.
 
-- A path or `file://` URL whose extension is a raster image (`png`, `jpg`,
-  `jpeg`, `jpe`, `gif`, `webp`, `bmp`, `tif`, `tiff`, `tga`; any case)
-  starts `sola-paint` with it (`$SOLA_PAINT`, else `sola-paint` in Sola's
-  bin directory: `/bin` on Oath, `/opt/sola/bin` elsewhere).
-- A path or `file://` URL ending in `.ics`, `.ical`, or `.icalendar` (any
-  case) starts `sola-calendar` from Sola's bin directory with it. A
-  running Calendar keeps its window: the new process hands the path over
-  (`$XDG_RUNTIME_DIR/sola/calendar.sock`) and exits. Calendar opens the
-  event as a new draft.
-- Anything else goes to the Browser, web URLs to images or `.ics` files
-  included. An absolute path becomes a `file://` URL; a relative path
-  does too when the file exists or it starts with `./` or `../`. A running
-  Browser gets the URL through its `chrome.sock`; otherwise
-  `sola-browser` is started with it (`$SOLA_BROWSER`, else `sola-browser`
-  in Sola's bin directory).
-
-`open` returns once the handoff or start is done (status 0); a missing
-binary or a failed start is status 3, with
-`open failed: <program> not found at <path>` or the spawn error. There is
-no fallback to another browser or image viewer.
+`open` exits 0 once the handler accepts the target, or status 3 on any
+failure (missing file, unclaimed type, or handler error). For interactive
+terminal use, `/bin/open` takes one or more targets directly and exits with
+`xdg-open`'s status codes (0–4).
 
 ### background
 

@@ -31,7 +31,8 @@ impl Target {
     }
 
     fn file(path: PathBuf, cwd: &Path) -> Target {
-        let path = if path.is_absolute() { path } else { cwd.join(path) };
+        let joined = if path.is_absolute() { path } else { cwd.join(path) };
+        let path = clean_curdir(&joined);
         let kind = path
             .extension()
             .and_then(|e| e.to_str())
@@ -90,6 +91,23 @@ impl std::fmt::Display for Kind {
             Kind::Scheme(s) => write!(f, "{s}: links"),
             Kind::Type(t) => write!(f, ".{t} files"),
         }
+    }
+}
+
+/// Drop redundant `.` components without touching the filesystem (keeps
+/// symlink names and extensions intact).
+fn clean_curdir(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        if c != Component::CurDir {
+            out.push(c);
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
     }
 }
 
@@ -163,6 +181,13 @@ mod tests {
         assert_eq!(
             parse("file:///tmp/My%20Invite.ics").as_arg(),
             "/tmp/My Invite.ics"
+        );
+        assert_eq!(
+            parse("./report.pdf"),
+            Target::File {
+                path: "/home/me/report.pdf".into(),
+                kind: Some("pdf".into())
+            }
         );
         assert_eq!(parse("/etc/hosts").kind(), None);
         assert_eq!(parse("C:\\x.txt").kind(), Some(Kind::Type("txt".into())));

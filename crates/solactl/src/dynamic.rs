@@ -55,6 +55,9 @@ pub fn run(args: Vec<String>) -> i32 {
             if entry.owner == "design" {
                 inject_design_context(method, &mut params);
             }
+            if method == sola_open::OPEN_METHOD {
+                resolve_open_target(&mut params);
+            }
             if let Err(e) = apply_bot_policy(&entry.owner, method, &params) {
                 eprintln!("solactl: {e}");
                 return 3;
@@ -182,6 +185,37 @@ pub(crate) fn inject_design_context(method: &str, params: &mut serde_json::Value
             map.insert("path".into(), serde_json::Value::String(cwd.display().to_string()));
         }
     }
+}
+
+/// `solactl <owner> open <target>`: resolve a local file path against the
+/// caller's cwd (URLs and bare hostnames stay untouched).
+pub(crate) fn resolve_open_target(params: &mut serde_json::Value) {
+    let Some(map) = params.as_object_mut() else {
+        return;
+    };
+    let Some(raw) = map.get("target").and_then(|v| v.as_str()).map(str::to_string) else {
+        return;
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    if let Some(resolved) = resolve_open_target_in(&raw, &cwd) {
+        map.insert("target".into(), serde_json::Value::String(resolved));
+    }
+}
+
+fn resolve_open_target_in(raw: &str, cwd: &std::path::Path) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        return Some(absolute_path(trimmed));
+    }
+    if let Some(sola_open::Target::File { path, .. }) = sola_open::Target::parse(trimmed, cwd) {
+        if trimmed.starts_with("./") || trimmed.starts_with("../") || path.exists() {
+            return Some(path.display().to_string());
+        }
+    }
+    None
 }
 
 pub(crate) fn invoke_timeout_secs(spec: &MethodSpec, params: &serde_json::Value) -> u64 {
@@ -391,6 +425,27 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         assert_eq!(absolute_path("~/a b"), format!("{home}/a b"));
         assert_eq!(absolute_path("~"), home);
+    }
+
+    #[test]
+    fn open_target_resolves_local_files_but_keeps_urls() {
+        let tmp = std::env::temp_dir().join("solactl-test-open-target");
+        let _ = std::fs::create_dir_all(&tmp);
+        let pdf = tmp.join("report.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+
+        assert_eq!(
+            resolve_open_target_in("report.pdf", &tmp),
+            Some(pdf.display().to_string())
+        );
+        assert_eq!(
+            resolve_open_target_in("./report.pdf", &tmp),
+            Some(pdf.display().to_string())
+        );
+        assert_eq!(resolve_open_target_in("https://example.com/a.pdf", &tmp), None);
+        assert_eq!(resolve_open_target_in("example.com", &tmp), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     fn spec() -> MethodSpec {
