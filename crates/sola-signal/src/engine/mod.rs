@@ -96,9 +96,9 @@ pub enum Event {
     Changed(Id),
     /// Names, or the list as a whole, changed.
     People,
-    /// A message to tell the user of.
-    Arrived { conversation: Id, title: String, text: String },
-    Typing { conversation: Id, who: String, started: bool },
+    /// A message to tell the user of (and clear any typing indicator from `sender`).
+    Arrived { conversation: Id, sender: Id, title: String, text: String, muted: bool },
+    Typing { conversation: Id, sender: Id, who: String, started: bool },
     /// Answer to [`Command::Lookup`]: `Ok(Some(recipient))`, `Ok(None)` if not on Signal, or why it failed.
     LookedUp { request_id: u64, query: String, result: std::result::Result<Option<Id>, String> },
     /// Answer to [`Command::CreateGroup`]: the new group's conversation.
@@ -507,16 +507,19 @@ impl Engine {
         for arrived in fx.arrived {
             let chats = self.store().chats()?;
             let Some(chat) = chats.iter().find(|chat| chat.id == arrived.conversation) else { continue };
-            if chat.muted {
-                continue;
-            }
             let sender = self.store().recipient(arrived.sender)?.name();
             let title = if chat.group { format!("{sender} in {}", chat.title) } else { sender };
-            (self.emit)(Event::Arrived { conversation: arrived.conversation, title, text: arrived.text });
+            (self.emit)(Event::Arrived {
+                conversation: arrived.conversation,
+                sender: arrived.sender,
+                title,
+                text: arrived.text,
+                muted: chat.muted,
+            });
         }
-        if let Some((conversation, who, started)) = fx.typing {
-            let who = self.store().recipient(who)?.name();
-            (self.emit)(Event::Typing { conversation, who, started });
+        if let Some((conversation, sender, started)) = fx.typing {
+            let who = self.store().recipient(sender)?.name();
+            (self.emit)(Event::Typing { conversation, sender, who, started });
         }
         self.owed.extend(fx.receipts);
         for group in fx.groups {

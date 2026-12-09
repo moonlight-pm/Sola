@@ -32,8 +32,12 @@ use compose::{Compose, LookupState};
 pub const APP_ID: &str = "sola-signal";
 /// Messages of a thread shown at first, and added by "Earlier messages".
 const PAGE: u32 = 200;
-/// How long "is typing" stays without news.
-const TYPING: Duration = Duration::from_secs(6);
+/// How long "is typing" stays after the last `STARTED` signal.
+/// Signal senders only re-send `STARTED` every 10 s and send `STOPPED` after a
+/// 3 s pause, so holding it for 30 s keeps it steady while someone composes.
+const TYPING: Duration = Duration::from_secs(30);
+/// How often typing expiry is checked while someone is typing.
+const TYPING_CHECK: Duration = Duration::from_secs(1);
 /// How often what changed is read again from the store.
 const SETTLE: Duration = Duration::from_millis(120);
 /// The name this device goes by on the phone's list of linked devices.
@@ -50,6 +54,8 @@ pub enum Msg {
     Engine(Event),
     /// Read again from the store what the engine said changed.
     Settle,
+    /// Expire stale typing indicators.
+    TypingTick,
     Escape,
 
     Search(String),
@@ -134,8 +140,8 @@ pub struct App {
     picked: Option<Id>,
     /// The alias being written for whoever the open conversation is with.
     aliasing: Option<String>,
-    /// Who is typing, where, and when we last heard so.
-    typing: Option<(Id, String, Instant)>,
+    /// Who is typing, by conversation and sender.
+    typing: TypingState,
     stale_list: bool,
     stale_thread: bool,
     picker: Option<FilePicker>,
@@ -182,7 +188,7 @@ impl App {
             files: Vec::new(),
             picked: None,
             aliasing: None,
-            typing: None,
+            typing: TypingState::default(),
             stale_list: false,
             stale_thread: false,
             picker: None,
@@ -247,8 +253,13 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let settle = if self.stale_list || self.stale_thread || self.typing.is_some() {
+        let settle = if self.stale_list || self.stale_thread {
             iced::time::every(SETTLE).map(|_| Msg::Settle)
+        } else {
+            Subscription::none()
+        };
+        let typing = if !self.typing.is_empty() {
+            iced::time::every(TYPING_CHECK).map(|_| Msg::TypingTick)
         } else {
             Subscription::none()
         };
@@ -266,6 +277,7 @@ impl App {
                 _ => None,
             }),
             settle,
+            typing,
         ])
     }
 
@@ -290,10 +302,8 @@ impl App {
                 if std::mem::take(&mut self.stale_thread) {
                     self.read_thread();
                 }
-                if self.typing.as_ref().is_some_and(|(_, _, at)| at.elapsed() > TYPING) {
-                    self.typing = None;
-                }
             }
+            Msg::TypingTick => self.typing.expire(Instant::now()),
             Msg::Escape => {
                 if self.picker.is_some() {
                     return Task::none();
@@ -700,6 +710,7 @@ impl App {
                 self.linked = Linked::No { code: None, failed: None };
                 self.open = None;
                 self.compose = None;
+                self.typing.clear();
                 tell(Command::Link { device_name: DEVICE_NAME.into() });
             }
             Event::LinkCode(url) => self.linked = Linked::No { code: code(&url), failed: None },
@@ -727,16 +738,14 @@ impl App {
                     self.people.clear();
                 }
             }
-            Event::Arrived { conversation, title, text } => {
-                if self.typing.as_ref().is_some_and(|(typing, ..)| *typing == conversation) {
-                    self.typing = None;
-                }
-                if !(self.focused && self.open == Some(conversation)) {
+            Event::Arrived { conversation, sender, title, text, muted } => {
+                self.typing.on_arrived(conversation, sender);
+                if !muted && !(self.focused && self.open == Some(conversation)) {
                     notify(conversation, &title, &text);
                 }
             }
-            Event::Typing { conversation, who, started } => {
-                self.typing = started.then(|| (conversation, who, Instant::now()));
+            Event::Typing { conversation, sender, who, started } => {
+                self.typing.on_typing(conversation, sender, who, started, Instant::now());
             }
             Event::LookedUp { request_id, query, result } => {
                 self.people = store().recipients().unwrap_or_default();
@@ -1031,4 +1040,104 @@ fn keep_pasted(bytes: &[u8], filename: &str) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("image.{extension}"));
     std::fs::write(&path, bytes)?;
     Ok(path)
+}
+
+/// Active typing indicators across conversations.
+///
+/// Signal clients send `STOPPED` after a brief pause (3 s on Android/iOS) even
+/// while the sender is still composing, and only refresh `STARTED` every 10 s.
+/// Ignoring `STOPPED` and holding the indicator until a message arrives or
+/// `TYPING` elapses keeps it steady instead of blinking on and off mid-message.
+#[derive(Default)]
+struct TypingState {
+    entries: Vec<(Id, Id, String, Instant)>,
+}
+
+impl TypingState {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn on_typing(&mut self, conversation: Id, sender: Id, who: String, started: bool, now: Instant) {
+        if !started {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|(c, s, ..)| *c == conversation && *s == sender) {
+            entry.2 = who;
+            entry.3 = now;
+        } else {
+            self.entries.push((conversation, sender, who, now));
+        }
+    }
+
+    fn on_arrived(&mut self, conversation: Id, sender: Id) {
+        self.entries.retain(|(c, s, ..)| !(*c == conversation && *s == sender));
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.entries.retain(|(_, _, _, at)| now.saturating_duration_since(*at) < TYPING);
+    }
+
+    fn label(&self, conversation: Id) -> Option<String> {
+        let names: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|(c, ..)| *c == conversation)
+            .map(|(_, _, name, _)| name.as_str())
+            .collect();
+        match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("{one} is typing…")),
+            [a, b] => Some(format!("{a} and {b} are typing…")),
+            [a, b, rest @ ..] => {
+                let more = rest.len();
+                let noun = if more == 1 { "other" } else { "others" };
+                Some(format!("{a}, {b}, and {more} {noun} are typing…"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_stays_steady_through_pauses_and_clears_on_arrival_or_expiry() {
+        let t0 = Instant::now();
+        let mut typing = TypingState::default();
+
+        typing.on_typing(1, 10, "Ada".into(), true, t0);
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+        assert_eq!(typing.label(2), None);
+
+        // Signal sends STOPPED after a 3-second pause; keep showing it.
+        typing.on_typing(1, 10, "Ada".into(), false, t0 + Duration::from_secs(3));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+
+        // Still shown past the old 6 s timeout and across Signal's 10 s refresh.
+        typing.expire(t0 + Duration::from_secs(9));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+        typing.on_typing(1, 10, "Ada".into(), true, t0 + Duration::from_secs(10));
+        typing.expire(t0 + Duration::from_secs(35));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+
+        // A second person in a group joins; arriving message clears only the sender.
+        typing.on_typing(1, 11, "Grace".into(), true, t0 + Duration::from_secs(12));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada and Grace are typing…"));
+        typing.on_typing(1, 12, "Linus".into(), true, t0 + Duration::from_secs(13));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada, Grace, and 1 other are typing…"));
+
+        typing.on_arrived(1, 10);
+        assert_eq!(typing.label(1).as_deref(), Some("Grace and Linus are typing…"));
+
+        // Quietly expires after TYPING without further STARTED signals.
+        typing.expire(t0 + Duration::from_secs(43));
+        assert!(typing.is_empty());
+        assert_eq!(typing.label(1), None);
+    }
 }

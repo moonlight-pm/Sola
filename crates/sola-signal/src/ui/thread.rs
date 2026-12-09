@@ -24,6 +24,8 @@ const PICTURE: f32 = 320.0;
 const ATTACHED: f32 = 64.0;
 /// The field an alias is written in.
 const ALIAS_W: f32 = 240.0;
+/// Fixed-height slot under the thread for typing status so bubbles never shift.
+const TYPING_H: f32 = 22.0;
 const QUICK: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 impl App {
@@ -95,7 +97,9 @@ impl App {
         }
         let bar = container(heading).height(BAR_H).padding(Padding::from([0.0, SPACE_LG])).center_y(BAR_H);
 
-        let mut messages = column![].spacing(SPACE_SM).padding(Padding::from([SPACE_MD, SPACE_LG]));
+        let mut messages = column![]
+            .spacing(SPACE_SM)
+            .padding(Padding { top: SPACE_MD, right: SPACE_LG, bottom: SPACE_XS, left: SPACE_LG });
         if self.thread.len() as u32 >= self.limit {
             messages = messages.push(
                 container(kit_btn::labeled_sm("Earlier Messages", kit_btn::ghost).on_press(Msg::Earlier))
@@ -121,14 +125,22 @@ impl App {
             messages = messages.push(self.view_bubble(bubble, named));
             before = Some(bubble);
         }
-        if let Some((_, who, _)) = self.typing.as_ref().filter(|(conversation, ..)| *conversation == chat.id) {
-            messages = messages.push(kit_text::caption(format!("{who} is typing…")).style(kit_text::muted));
-        }
+
+        let typing: Element<'_, Msg> = match self.typing.label(chat.id) {
+            Some(label) => kit_text::caption(label).style(kit_text::muted).into(),
+            None => Space::new().height(0).into(),
+        };
+        let typing_bar = container(typing)
+            .height(TYPING_H)
+            .width(Length::Fill)
+            .padding(Padding::from([0.0, SPACE_LG]))
+            .center_y(TYPING_H);
 
         column![
             bar,
             h_hairline(),
             scroll::scrollable(messages).id(thread_id()).anchor_bottom().height(Length::Fill).width(Length::Fill),
+            typing_bar,
             h_hairline(),
             self.view_composer(),
         ]
