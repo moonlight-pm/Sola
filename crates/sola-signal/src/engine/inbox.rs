@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
-use libsignal_core::{Aci, DeviceId, ServiceId};
+use libsignal_core::{Aci, DeviceId, Pni, ServiceId};
 use prost::Message;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
@@ -125,8 +125,7 @@ impl Inbox {
             (None, Some(sent)) => {
                 let to = service_id(sent.destination_service_id_binary.as_deref(), sent.destination_service_id.as_deref())
                     .context("a transcript with no destination")?;
-                let ServiceId::Aci(to) = to else { bail!("a transcript to a phone-number identity") };
-                self.store.conversation_with(self.store.recipient_for(to)?)?
+                self.store.conversation_with(self.store.recipient_for_service_id(to)?)?
             }
             (None, None) => {
                 if self.store.recipient(author)?.blocked {
@@ -421,6 +420,20 @@ pub fn aci(binary: Option<&[u8]>, text: Option<&str>) -> Option<Aci> {
         ServiceId::Aci(aci) => Some(aci),
         ServiceId::Pni(_) => None,
     }
+}
+
+pub fn pni(binary: Option<&[u8]>, text: Option<&str>) -> Option<Pni> {
+    match binary {
+        Some(bytes) if bytes.len() == 16 => return uuid::Uuid::from_slice(bytes).ok().map(Pni::from),
+        Some(bytes) if !bytes.is_empty() => {
+            if let Some(ServiceId::Pni(pni)) = ServiceId::parse_from_service_id_binary(bytes) {
+                return Some(pni);
+            }
+        }
+        _ => {}
+    }
+    let text = text.filter(|s| !s.is_empty())?;
+    Pni::parse_from_service_id_string(text).or_else(|| uuid::Uuid::parse_str(text).ok().map(Pni::from))
 }
 
 fn attachment(pointer: &AttachmentPointer) -> NewAttachment {

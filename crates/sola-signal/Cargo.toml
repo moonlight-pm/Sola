@@ -25,6 +25,7 @@ libsignal-net-chat = { git = "https://github.com/signalapp/libsignal", tag = "v0
 libsignal-provisioning = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 signal-crypto = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+usernames = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 anyhow = "1"
 async-trait = "0.1"

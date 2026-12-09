@@ -10097,6 +10097,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ureq",
+ "usernames",
  "uuid",
  "zkgroup",
 ]

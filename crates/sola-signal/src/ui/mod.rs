@@ -2,6 +2,7 @@
 //! reads the store itself and asks the engine for everything else.
 
 pub mod bridge;
+mod compose;
 mod list;
 mod style;
 mod thread;
@@ -23,9 +24,10 @@ use sola_kit::components::text as kit_text;
 use sola_kit::components::text_input::{self, MenuEdit, MenuEdited};
 use sola_kit::theme::default_theme;
 
-use crate::engine::{Command, Event};
+use crate::engine::{Command, Event, lookup};
 use crate::store::chats::{Bubble, Chat, Id, Recipient};
 use bridge::{store, tell};
+use compose::{Compose, LookupState};
 
 pub const APP_ID: &str = "sola-signal";
 /// Messages of a thread shown at first, and added by "Earlier messages".
@@ -54,6 +56,17 @@ pub enum Msg {
     Open(Id),
     /// Open the conversation with someone, making it if there is none.
     OpenPerson(Id),
+    NewChat,
+    NewGroup,
+    ComposeClose,
+    ComposeQuery(String),
+    ComposeSubmit,
+    ComposeLookup,
+    GroupName(String),
+    GroupFilter(String),
+    GroupFilterSubmit,
+    GroupToggleMember(Id),
+    GroupCreate,
     Draft(text_editor::Action),
     Send,
     /// Pick a message (or put it down): its actions show under it.
@@ -127,6 +140,8 @@ pub struct App {
     stale_thread: bool,
     picker: Option<FilePicker>,
     last_dir: Option<PathBuf>,
+    compose: Option<Compose>,
+    request_seq: u64,
 }
 
 fn editor_id() -> WidgetId {
@@ -172,6 +187,8 @@ impl App {
             stale_thread: false,
             picker: None,
             last_dir: None,
+            compose: None,
+            request_seq: 0,
         };
         app.take_account();
         // Pictures pasted and never sent.
@@ -200,10 +217,19 @@ impl App {
     }
 
     fn frame_title(&self) -> String {
-        match self.open_chat() {
-            Some(chat) => chat.title.clone(),
-            None => "Signal".into(),
+        match &self.compose {
+            Some(Compose::Chat { .. }) => "New Conversation".into(),
+            Some(Compose::Group { .. }) => "New Group".into(),
+            None => match self.open_chat() {
+                Some(chat) => chat.title.clone(),
+                None => "Signal".into(),
+            },
         }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.request_seq += 1;
+        self.request_seq
     }
 
     pub fn theme(&self) -> Theme {
@@ -272,6 +298,13 @@ impl App {
                 if self.picker.is_some() {
                     return Task::none();
                 }
+                if self.compose.take().is_some() {
+                    return if self.open.is_some() {
+                        iced::widget::operation::focus(editor_id())
+                    } else {
+                        Task::none()
+                    };
+                }
                 if self.aliasing.take().is_some() {
                     return iced::widget::operation::focus(editor_id());
                 }
@@ -295,12 +328,147 @@ impl App {
                 });
                 match opened {
                     Ok(conversation) => {
+                        self.compose = None;
                         self.search.clear();
                         self.read_list();
                         return self.open_conversation(conversation);
                     }
                     Err(e) => tracing::warn!("opening a conversation: {e:#}"),
                 }
+            }
+            Msg::NewChat => {
+                if !matches!(self.linked, Linked::Yes) {
+                    return Task::none();
+                }
+                self.aliasing = None;
+                self.picked = None;
+                self.people = store().recipients().unwrap_or_default();
+                self.compose = Some(Compose::Chat { query: String::new(), lookup: LookupState::Idle });
+                return iced::widget::operation::focus(compose::new_chat_query_id());
+            }
+            Msg::NewGroup => {
+                if !matches!(self.linked, Linked::Yes) {
+                    return Task::none();
+                }
+                self.aliasing = None;
+                self.picked = None;
+                self.people = store().recipients().unwrap_or_default();
+                self.compose = Some(Compose::Group {
+                    name: String::new(),
+                    filter: String::new(),
+                    members: Vec::new(),
+                    lookup: LookupState::Idle,
+                    creating: None,
+                    error: None,
+                });
+                return iced::widget::operation::focus(compose::group_name_id());
+            }
+            Msg::ComposeClose => {
+                self.compose = None;
+                if self.open.is_some() {
+                    return iced::widget::operation::focus(editor_id());
+                }
+            }
+            Msg::ComposeQuery(text) => {
+                if let Some(Compose::Chat { query, lookup }) = &mut self.compose {
+                    *query = text;
+                    *lookup = LookupState::Idle;
+                }
+            }
+            Msg::ComposeSubmit => {
+                let Some(Compose::Chat { query, .. }) = &self.compose else { return Task::none() };
+                if lookup::parse_target(query).is_some() {
+                    return self.update(Msg::ComposeLookup);
+                }
+                let matches = compose::filtered_contacts(&self.people, self.me, query, true);
+                if matches.len() == 1 {
+                    return self.update(Msg::OpenPerson(matches[0].id));
+                }
+            }
+            Msg::ComposeLookup => {
+                let raw = match &self.compose {
+                    Some(Compose::Chat { query, lookup }) => {
+                        if matches!(lookup, LookupState::Searching { .. }) {
+                            return Task::none();
+                        }
+                        query.clone()
+                    }
+                    Some(Compose::Group { filter, lookup, creating: None, .. }) => {
+                        if matches!(lookup, LookupState::Searching { .. }) {
+                            return Task::none();
+                        }
+                        filter.clone()
+                    }
+                    _ => return Task::none(),
+                };
+                let Some(target) = lookup::parse_target(&raw) else { return Task::none() };
+                let label = target.label();
+                let request_id = self.next_request_id();
+                match &mut self.compose {
+                    Some(Compose::Chat { lookup, .. } | Compose::Group { lookup, .. }) => {
+                        *lookup = LookupState::Searching { request_id, query: label.clone() };
+                    }
+                    None => return Task::none(),
+                }
+                tell(Command::Lookup { request_id, query: label });
+            }
+            Msg::GroupName(text) => {
+                if let Some(Compose::Group { name, error, creating: None, .. }) = &mut self.compose {
+                    *name = text;
+                    *error = None;
+                }
+            }
+            Msg::GroupFilter(text) => {
+                if let Some(Compose::Group { filter, lookup, creating: None, .. }) = &mut self.compose {
+                    *filter = text;
+                    *lookup = LookupState::Idle;
+                }
+            }
+            Msg::GroupFilterSubmit => {
+                let Some(Compose::Group { filter, creating: None, .. }) = &self.compose else {
+                    return Task::none();
+                };
+                if lookup::parse_target(filter).is_some() {
+                    return self.update(Msg::ComposeLookup);
+                }
+                let matches = compose::filtered_contacts(&self.people, self.me, filter, false);
+                if matches.len() == 1 {
+                    let id = matches[0].id;
+                    if let Some(Compose::Group { filter, members, error, .. }) = &mut self.compose {
+                        if !members.contains(&id) {
+                            members.push(id);
+                        }
+                        filter.clear();
+                        *error = None;
+                    }
+                }
+            }
+            Msg::GroupToggleMember(id) => {
+                if let Some(Compose::Group { members, error, creating: None, .. }) = &mut self.compose {
+                    if let Some(index) = members.iter().position(|member| *member == id) {
+                        members.remove(index);
+                    } else if id != self.me {
+                        members.push(id);
+                    }
+                    *error = None;
+                }
+            }
+            Msg::GroupCreate => {
+                let ready = match &self.compose {
+                    Some(Compose::Group { name, members, creating: None, .. })
+                        if !name.trim().is_empty() && !members.is_empty() =>
+                    {
+                        Some((name.trim().to_owned(), members.clone()))
+                    }
+                    _ => None,
+                };
+                let Some((title, members)) = ready else { return Task::none() };
+                let request_id = self.next_request_id();
+                if let Some(Compose::Group { creating, error, .. }) = &mut self.compose {
+                    *creating = Some(request_id);
+                    *error = None;
+                }
+                tell(Command::CreateGroup { request_id, title, members });
             }
             Msg::Draft(action) => self.draft.perform(action),
             Msg::Send => self.send(),
@@ -403,7 +571,7 @@ impl App {
             Msg::Pasted(Offer::Text(text)) => return self.menu_edit(MenuEdit::Paste(text)),
             Msg::Pasted(Offer::Image { bytes, filename, .. }) => {
                 // A picture goes with a new message, not into an edit of one.
-                if self.open.is_some() && self.editing.is_none() {
+                if self.compose.is_none() && self.open.is_some() && self.editing.is_none() {
                     match keep_pasted(&bytes, &filename) {
                         Ok(path) => self.files.push(path),
                         Err(e) => tracing::error!("keeping a pasted picture: {e:#}"),
@@ -441,14 +609,16 @@ impl App {
             "paste" => paste(),
             "select_all" => self.menu_edit(MenuEdit::SelectAll),
             "find" => iced::widget::operation::focus(search_id()),
-            "attach" if self.open.is_some() => self.update(Msg::Attach),
-            "alias" => self.update(Msg::Alias),
+            "new_chat" => self.update(Msg::NewChat),
+            "new_group" => self.update(Msg::NewGroup),
+            "attach" if self.open.is_some() && self.compose.is_none() => self.update(Msg::Attach),
+            "alias" if self.compose.is_none() => self.update(Msg::Alias),
             "connect" => {
                 tell(Command::Connect);
                 Task::none()
             }
-            _ => match (action.strip_prefix("timer:").and_then(|s| s.parse().ok()), self.open) {
-                (Some(seconds), Some(conversation)) => {
+            _ => match (action.strip_prefix("timer:").and_then(|s| s.parse().ok()), self.open, self.compose.is_none()) {
+                (Some(seconds), Some(conversation), true) => {
                     tell(Command::SetTimer { conversation, seconds });
                     Task::none()
                 }
@@ -465,6 +635,9 @@ impl App {
 
     fn on_menu_edited(&mut self, edit: MenuEdit, done: Option<MenuEdited>) -> Task<Msg> {
         let Some(done) = done else {
+            if self.compose.is_some() || self.open.is_none() {
+                return Task::none();
+            }
             return match edit {
                 MenuEdit::Paste(text) => {
                     self.draft.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))));
@@ -489,9 +662,30 @@ impl App {
             };
         };
         if let Some(value) = done.value {
-            match self.aliasing.as_mut() {
-                Some(alias) if done.id == Some(alias_id()) => *alias = value,
-                _ => self.search = value,
+            if done.id == Some(alias_id()) {
+                if let Some(alias) = self.aliasing.as_mut() {
+                    *alias = value;
+                }
+            } else if done.id == Some(compose::new_chat_query_id()) {
+                if let Some(Compose::Chat { query, lookup }) = &mut self.compose {
+                    *query = value;
+                    *lookup = LookupState::Idle;
+                }
+            } else if done.id == Some(compose::group_name_id()) {
+                if let Some(Compose::Group { name, error, creating: None, .. }) = &mut self.compose {
+                    *name = value;
+                    *error = None;
+                }
+            } else if done.id == Some(compose::group_filter_id()) {
+                if let Some(Compose::Group { filter, lookup, creating: None, .. }) = &mut self.compose {
+                    *filter = value;
+                    *lookup = LookupState::Idle;
+                }
+            } else {
+                self.search = value;
+                if !self.search.is_empty() && self.people.is_empty() {
+                    self.people = store().recipients().unwrap_or_default();
+                }
             }
         }
         match done.copied {
@@ -505,6 +699,7 @@ impl App {
             Event::Unlinked => {
                 self.linked = Linked::No { code: None, failed: None };
                 self.open = None;
+                self.compose = None;
                 tell(Command::Link { device_name: DEVICE_NAME.into() });
             }
             Event::LinkCode(url) => self.linked = Linked::No { code: code(&url), failed: None },
@@ -526,7 +721,11 @@ impl App {
             Event::People => {
                 self.stale_list = true;
                 self.stale_thread = true;
-                self.people.clear();
+                if self.compose.is_some() || !self.search.is_empty() {
+                    self.people = store().recipients().unwrap_or_default();
+                } else {
+                    self.people.clear();
+                }
             }
             Event::Arrived { conversation, title, text } => {
                 if self.typing.as_ref().is_some_and(|(typing, ..)| *typing == conversation) {
@@ -538,6 +737,55 @@ impl App {
             }
             Event::Typing { conversation, who, started } => {
                 self.typing = started.then(|| (conversation, who, Instant::now()));
+            }
+            Event::LookedUp { request_id, query, result } => {
+                self.people = store().recipients().unwrap_or_default();
+                match &mut self.compose {
+                    Some(Compose::Chat { lookup, .. }) => {
+                        if matches!(lookup, LookupState::Searching { request_id: active, .. } if *active == request_id) {
+                            match result {
+                                Ok(Some(id)) => return self.update(Msg::OpenPerson(id)),
+                                Ok(None) => *lookup = LookupState::NotFound(query),
+                                Err(why) => *lookup = LookupState::Failed(why),
+                            }
+                        }
+                    }
+                    Some(Compose::Group { filter, members, lookup, error, .. }) => {
+                        if matches!(lookup, LookupState::Searching { request_id: active, .. } if *active == request_id) {
+                            match result {
+                                Ok(Some(id)) if id == self.me => {
+                                    *lookup = LookupState::Failed("You are added to the group automatically.".into());
+                                }
+                                Ok(Some(id)) => {
+                                    if !members.contains(&id) {
+                                        members.push(id);
+                                    }
+                                    filter.clear();
+                                    *lookup = LookupState::Idle;
+                                    *error = None;
+                                }
+                                Ok(None) => *lookup = LookupState::NotFound(query),
+                                Err(why) => *lookup = LookupState::Failed(why),
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Event::GroupCreated { request_id, conversation } => {
+                self.read_list();
+                if matches!(&self.compose, Some(Compose::Group { creating: Some(active), .. }) if *active == request_id) {
+                    self.compose = None;
+                    return self.open_conversation(conversation);
+                }
+            }
+            Event::GroupCreateFailed { request_id, why } => {
+                if let Some(Compose::Group { creating, error, .. }) = &mut self.compose
+                    && *creating == Some(request_id)
+                {
+                    *creating = None;
+                    *error = Some(why);
+                }
             }
         }
         Task::none()
@@ -578,6 +826,7 @@ impl App {
     }
 
     fn open_conversation(&mut self, conversation: Id) -> Task<Msg> {
+        self.compose = None;
         if self.open == Some(conversation) {
             return iced::widget::operation::focus(editor_id());
         }
@@ -642,7 +891,13 @@ impl App {
     pub fn view(&self) -> Element<'_, Msg> {
         let content: Element<'_, Msg> = match &self.linked {
             Linked::No { code, failed } => self.view_link(code.as_ref(), failed.as_deref()),
-            Linked::Yes => row![self.view_list(), list::v_hairline(), self.view_thread()].height(Length::Fill).into(),
+            Linked::Yes => {
+                let right = match &self.compose {
+                    Some(compose) => self.view_compose(compose),
+                    None => self.view_thread(),
+                };
+                row![self.view_list(), list::v_hairline(), right].height(Length::Fill).into()
+            }
         };
         let body: Element<'_, Msg> =
             container(content).width(Length::Fill).height(Length::Fill).style(style::canvas).into();

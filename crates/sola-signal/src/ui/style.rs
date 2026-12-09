@@ -156,6 +156,51 @@ pub fn card(theme: &Theme) -> container::Style {
     }
 }
 
+/// A selected member chip in the new-group form.
+pub fn chip(theme: &Theme) -> container::Style {
+    let p = theme.extended_palette();
+    container::Style {
+        background: Some(Background::Color(p.background.strong.color)),
+        text_color: Some(p.background.base.text),
+        border: Border { radius: RADIUS_PILL.into(), width: 1.0, color: mix_white(raised_color(theme), HAIRLINE_A) },
+        ..container::Style::default()
+    }
+}
+
+/// The selection mark on a contact row when picking group members.
+pub fn checkbox(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = theme.extended_palette();
+        let (fill, border_color) = if selected {
+            (Some(Background::Color(p.primary.base.color)), p.primary.base.color)
+        } else {
+            (None, mix_white(raised_color(theme), HAIRLINE_A * 2.0))
+        };
+        container::Style {
+            background: fill,
+            text_color: Some(if selected { on_color(p.primary.base.color) } else { p.background.base.text }),
+            border: Border { radius: 5.0.into(), width: 1.5, color: border_color },
+            ..container::Style::default()
+        }
+    }
+}
+
+/// A clickable card row (e.g. "Find +1… on Signal").
+pub fn action_row(theme: &Theme, status: button::Status) -> button::Style {
+    let p = theme.extended_palette();
+    let raised = raised_color(theme);
+    let fill = match status {
+        button::Status::Hovered | button::Status::Pressed => p.background.strong.color,
+        _ => mix_white(raised, 0.04),
+    };
+    button::Style {
+        background: Some(Background::Color(fill)),
+        text_color: p.background.base.text,
+        border: Border { radius: RADIUS_MD.into(), width: 1.0, color: mix_white(raised, HAIRLINE_A) },
+        ..button::Style::default()
+    }
+}
+
 /// The paper the code to scan is drawn on: white whatever the theme, so a
 /// phone reads it.
 pub fn paper(_theme: &Theme) -> container::Style {

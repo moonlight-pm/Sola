@@ -179,6 +179,8 @@ const STEPS: &[&str] = &[
         (SELECT max(received_at) FROM messages WHERE conversation = conversations.id), last_activity)",
     // 5: a name of our own for someone, shown before any other.
     "ALTER TABLE recipients ADD COLUMN alias TEXT",
+    // 6: group members awaiting profile key (invited, not yet joined).
+    "ALTER TABLE group_members ADD COLUMN pending INTEGER NOT NULL DEFAULT 0",
 ];
 
 pub fn migrate(db: &Connection) -> Result<()> {

@@ -29,12 +29,23 @@ const QUICK: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 impl App {
     pub(super) fn view_thread(&self) -> Element<'_, Msg> {
         let Some(chat) = self.open_chat() else {
-            return container(kit_text::body("Pick a conversation").style(kit_text::muted))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into();
+            return container(
+                column![
+                    kit_text::body("Pick a conversation").style(kit_text::muted),
+                    row![
+                        kit_btn::labeled_sm("New Conversation", kit_btn::secondary).on_press(Msg::NewChat),
+                        kit_btn::labeled_sm("New Group", kit_btn::secondary).on_press(Msg::NewGroup),
+                    ]
+                    .spacing(SPACE_SM),
+                ]
+                .spacing(SPACE_MD)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
         };
 
         let mut heading = row![avatar(chat.id, &chat.title, 28.0)].spacing(SPACE_MD).align_y(Alignment::Center);
@@ -60,6 +71,13 @@ impl App {
                 heading = heading.push(text(chat.title.as_str()).size(15).font(fonts::ui_medium()));
                 if let Some(own) = &chat.own_name {
                     heading = heading.push(kit_text::caption(own.as_str()).style(kit_text::muted));
+                }
+                if chat.group && (chat.member_count > 0 || chat.pending_count > 0) {
+                    let summary = match (chat.member_count, chat.pending_count) {
+                        (m, 0) => format!("{m} {}", if m == 1 { "member" } else { "members" }),
+                        (m, p) => format!("{m} {} · {p} invited", if m == 1 { "member" } else { "members" }),
+                    };
+                    heading = heading.push(kit_text::caption(summary).style(kit_text::muted));
                 }
             }
         }

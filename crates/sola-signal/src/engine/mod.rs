@@ -9,6 +9,7 @@ mod files;
 mod groups;
 mod inbox;
 mod jobs;
+pub mod lookup;
 mod outgoing;
 mod profile;
 mod storage;
@@ -71,6 +72,10 @@ pub enum Command {
     Fetch { attachment: Id },
     /// Send a message that failed again.
     Retry { message: Id },
+    /// Look up someone new on Signal by E.164 phone number or username.
+    Lookup { request_id: u64, query: String },
+    /// Create a new v2 group with `title` and `members` (excluding ourselves).
+    CreateGroup { request_id: u64, title: String, members: Vec<Id> },
     /// Connect now, not when the wait is over.
     Connect,
 }
@@ -94,6 +99,11 @@ pub enum Event {
     /// A message to tell the user of.
     Arrived { conversation: Id, title: String, text: String },
     Typing { conversation: Id, who: String, started: bool },
+    /// Answer to [`Command::Lookup`]: `Ok(Some(recipient))`, `Ok(None)` if not on Signal, or why it failed.
+    LookedUp { request_id: u64, query: String, result: std::result::Result<Option<Id>, String> },
+    /// Answer to [`Command::CreateGroup`]: the new group's conversation.
+    GroupCreated { request_id: u64, conversation: Id },
+    GroupCreateFailed { request_id: u64, why: String },
 }
 
 enum Input {
@@ -107,6 +117,8 @@ enum Input {
     Linked(Result<Box<Linked>>),
     /// A job's result is in the store.
     Done(Effects),
+    LookedUp { request_id: u64, query: String, result: Result<Option<Id>> },
+    GroupCreated { request_id: u64, result: Result<([u8; 32], [u8; 32], groups::State)> },
 }
 
 /// The engine's end for the window.
@@ -381,6 +393,14 @@ impl Engine {
             }
             Input::Linked(linked) => self.linked(linked),
             Input::Done(effects) => self.apply(effects).await,
+            Input::LookedUp { request_id, query, result } => {
+                if matches!(result, Ok(Some(_))) {
+                    (self.emit)(Event::People);
+                }
+                (self.emit)(Event::LookedUp { request_id, query, result: result.map_err(|e| format!("{e:#}")) });
+                Ok(())
+            }
+            Input::GroupCreated { request_id, result } => self.group_created(request_id, result),
         }
     }
 
@@ -573,7 +593,7 @@ impl Engine {
         let wire = self.wire().ok_or_else(|| Failure::Later(anyhow!("not connected")))?;
         let account = self.account().map_err(never)?;
         let recipient = self.store().recipient(to).map_err(never)?;
-        let aci = recipient.aci.context("someone with no account id").map_err(never)?;
+        let service_id = recipient.service_id().context("someone with no Signal address").map_err(never)?;
         let certificate = self.certificate(&wire).await;
         let sealed = certificate.as_ref().map(|certificate| Sealed { chat: &wire.unauth, certificate });
         let options = Options {
@@ -584,8 +604,8 @@ impl Engine {
             group,
         };
         let sender = Sender::new(self.store(), &account, &wire.chat, sealed);
-        let sealed = sender.deliver(aci.into(), content, &options).await?;
-        Ok((aci.into(), sealed))
+        let sealed = sender.deliver(service_id, content, &options).await?;
+        Ok((service_id, sealed))
     }
 
     /// The sender certificate, fetched again when it has under an hour left.
@@ -685,6 +705,7 @@ impl Engine {
                 outgoing::message(&self.shared, conversation, message, item.timestamp).await?
             }
         };
+        let group_update = is_group_update(&content);
         let (targets, group) = match (item.conversation, item.recipient) {
             (Some(conversation), _) => {
                 let conversation = self.store().conversation(conversation).map_err(never)?;
@@ -698,7 +719,15 @@ impl Engine {
                         }
                         let group = self.store().group(group).map_err(never)?;
                         let identifier = inbox::group_identifier(&group.master_key).map_err(never)?;
-                        (group.members.into_iter().filter(|member| *member != me).collect(), Some(identifier))
+                        let mut targets: Vec<Id> = group.members.into_iter().filter(|member| *member != me).collect();
+                        if group_update {
+                            for pending in group.pending_members {
+                                if pending != me && !targets.contains(&pending) {
+                                    targets.push(pending);
+                                }
+                            }
+                        }
+                        (targets, Some(identifier))
                     }
                     _ => return Err(never(anyhow!("a conversation with no one in it"))),
                 }
@@ -710,7 +739,11 @@ impl Engine {
             content.content,
             Some(proto::content::Content::DataMessage(_) | proto::content::Content::EditMessage(_))
         );
-        let hint = if said { ContentHint::Resendable } else { ContentHint::Implicit };
+        let hint = if item.message.is_some() || matches!(content.content, Some(proto::content::Content::EditMessage(_))) {
+            ContentHint::Resendable
+        } else {
+            ContentHint::Implicit
+        };
 
         let mut delivered = Vec::new();
         let mut refused = None;
@@ -745,7 +778,7 @@ impl Engine {
             }
             sent.expiration_start_timestamp = expires.then(now);
             let to = match (group.is_some(), targets.first()) {
-                (false, Some(target)) => self.store().recipient(*target).map_err(never)?.aci.map(ServiceId::from),
+                (false, Some(target)) => self.store().recipient(*target).map_err(never)?.service_id(),
                 _ => None,
             };
             let transcript = send::transcript(to, &delivered, sent, item.timestamp);
@@ -840,6 +873,44 @@ impl Engine {
                 self.connect();
             }
             Err(e) => (self.emit)(Event::LinkFailed(format!("{e:#}"))),
+        }
+        Ok(())
+    }
+
+    fn group_created(
+        &mut self,
+        request_id: u64,
+        result: Result<([u8; 32], [u8; 32], groups::State)>,
+    ) -> Result<()> {
+        match result {
+            Ok((master_key, identifier, state)) => {
+                let group_id = self.store().group_for(&master_key, &identifier)?;
+                let conversation = jobs::store_group(&self.shared, group_id, &state, &self.jobs)?;
+                let timestamp = now();
+                self.store().open_conversation(conversation, timestamp)?;
+                let mut fx = Effects::default();
+                self.inbox().note(
+                    conversation,
+                    self.shared.me.get(),
+                    "You created the group.",
+                    timestamp,
+                    false,
+                    &mut fx,
+                )?;
+                // Announce the new group to every member (active and invited) and our own devices.
+                let update = outgoing::frame(&self.shared, conversation, timestamp)?;
+                outgoing::enqueue(
+                    &self.shared,
+                    conversation,
+                    None,
+                    timestamp,
+                    proto::content::Content::DataMessage(update),
+                )?;
+                (self.emit)(Event::People);
+                (self.emit)(Event::Changed(conversation));
+                (self.emit)(Event::GroupCreated { request_id, conversation });
+            }
+            Err(e) => (self.emit)(Event::GroupCreateFailed { request_id, why: format!("{e:#}") }),
         }
         Ok(())
     }
@@ -965,6 +1036,20 @@ impl Engine {
                 })?;
                 (self.emit)(Event::Changed(conversation));
             }
+            Command::Lookup { request_id, query } => {
+                let (shared, net, inputs) = (self.shared.clone(), self.net.clone(), self.inputs.clone());
+                tokio::task::spawn_local(async move {
+                    let result = lookup::find(&shared, &net, &query).await;
+                    let _ = inputs.send(Input::LookedUp { request_id, query, result });
+                });
+            }
+            Command::CreateGroup { request_id, title, members } => {
+                let (shared, inputs) = (self.shared.clone(), self.inputs.clone());
+                tokio::task::spawn_local(async move {
+                    let result = groups::create(&shared, &title, &members).await;
+                    let _ = inputs.send(Input::GroupCreated { request_id, result });
+                });
+            }
         }
         Ok(())
     }
@@ -1017,6 +1102,22 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// A bare group-context `DataMessage` (no body, attachments, reaction, delete,
+/// or flags): used to announce a newly created group to active and invited
+/// members alike.
+fn is_group_update(content: &Content) -> bool {
+    let Some(proto::content::Content::DataMessage(message)) = &content.content else {
+        return false;
+    };
+    message.group_v2.is_some()
+        && message.body.is_none()
+        && message.attachments.is_empty()
+        && message.reaction.is_none()
+        && message.delete.is_none()
+        && message.admin_delete.is_none()
+        && message.flags() == 0
 }
 
 /// Signal's certificate that this device is who its sealed messages say,
@@ -1077,4 +1178,50 @@ pub async fn selftest(store: Store) -> Result<()> {
     anyhow::ensure!(back == plain, "what came back is not what went up");
     println!("downloaded and decrypted: the same bytes");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_bare_group_update() {
+        let group = Some(proto::GroupContextV2 { master_key: Some(vec![1; 32]), revision: Some(0), group_change: None });
+        let bare = Content {
+            content: Some(proto::content::Content::DataMessage(proto::DataMessage {
+                timestamp: Some(1),
+                profile_key: Some(vec![2; 32]),
+                group_v2: group.clone(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(is_group_update(&bare));
+
+        let with_body = Content {
+            content: Some(proto::content::Content::DataMessage(proto::DataMessage {
+                body: Some("hi".into()),
+                group_v2: group.clone(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(!is_group_update(&with_body));
+
+        let timer_update = Content {
+            content: Some(proto::content::Content::DataMessage(proto::DataMessage {
+                flags: Some(proto::data_message::Flags::ExpirationTimerUpdate as u32),
+                group_v2: group,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(!is_group_update(&timer_update));
+
+        let direct = Content {
+            content: Some(proto::content::Content::DataMessage(proto::DataMessage::default())),
+            ..Default::default()
+        };
+        assert!(!is_group_update(&direct));
+    }
 }

@@ -5,18 +5,23 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use anyhow::{Result, anyhow};
 use http::HeaderName;
+use libsignal_core::{Aci, E164, Pni};
+use libsignal_net::auth::Auth;
+use libsignal_net::cdsi::{CdsiConnection, LookupError, LookupRequest};
 use libsignal_net::chat::{
     self, ChatConnection, ChatHeaders, ConnectError, RECOMMENDED_CHAT_WS_CONFIG, Request, Response, SendError,
 };
 use libsignal_net::connect_state::{
     ConnectState, ConnectionResources, DefaultConnectorFactory, PreconnectingFactory, SUGGESTED_CONNECT_CONFIG,
 };
+use libsignal_net::enclave::AnyEnclaveEndpoint as _;
 use libsignal_net::env::{Env, PROD, StaticIpOrder, UserAgent};
-use libsignal_net::infra::OverrideNagleAlgorithm;
+use libsignal_net::infra::{AsHttpHeader as _, OverrideNagleAlgorithm};
 use libsignal_net_infra::EnableDomainFronting;
 use libsignal_net_infra::dns::DnsResolver;
-use libsignal_net_infra::route::{DirectOrProxyMode, DirectOrProxyProvider};
+use libsignal_net_infra::route::{DirectOrProxyMode, DirectOrProxyProvider, RouteProviderExt as _};
 use libsignal_net_infra::utils::no_network_change_events;
 
 pub use libsignal_net::env::constants::{CHAT_PROVISIONING_PATH, CHAT_WEBSOCKET_PATH};
@@ -87,6 +92,58 @@ impl Net {
             false,
             listener,
         ))
+    }
+
+    /// Look up one E.164 phone number through Signal's attested CDSI enclave.
+    pub async fn cdsi_lookup(&self, auth: &Auth, e164: E164) -> Result<Option<(Option<Aci>, Option<Pni>)>> {
+        let cdsi = &self.env.cdsi;
+        let user_agent = self.user_agent.as_header();
+        let route_provider = cdsi
+            .enclave_websocket_provider(EnableDomainFronting::No)
+            .map_routes(move |mut route| {
+                route.fragment.headers.extend([user_agent.clone()]);
+                route
+            });
+        let connect_state = ConnectState::new(SUGGESTED_CONNECT_CONFIG);
+        let resources = ConnectionResources {
+            connect_state: &connect_state,
+            dns_resolver: &self.dns,
+            network_change_event: &no_network_change_events(),
+            confirmation_header_name: cdsi.domain_config.connect.confirmation_header_name.map(HeaderName::from_static),
+        };
+        let connected = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            CdsiConnection::connect_with(
+                resources,
+                cdsi.domain_config.connect.service,
+                DirectOrProxyProvider::direct(route_provider),
+                cdsi.ws_config,
+                &cdsi.params,
+                auth,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("phone lookup timed out"))?
+        .map_err(cdsi_error)?;
+        let request = LookupRequest { new_e164s: vec![e164], ..Default::default() };
+        let (_token, remaining) = tokio::time::timeout(REQUEST_TIMEOUT, connected.send_request(request))
+            .await
+            .map_err(|_| anyhow!("phone lookup timed out"))?
+            .map_err(cdsi_error)?;
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, remaining.collect())
+            .await
+            .map_err(|_| anyhow!("phone lookup timed out"))?
+            .map_err(cdsi_error)?;
+        Ok(response.records.into_iter().find(|entry| entry.e164 == e164).map(|entry| (entry.aci, entry.pni)))
+    }
+}
+
+fn cdsi_error(err: LookupError) -> anyhow::Error {
+    match err {
+        LookupError::RateLimited(retry) => {
+            anyhow!("Signal rate-limited phone lookups; try again in {}s", retry.retry_after_seconds)
+        }
+        other => anyhow!("phone lookup: {other}"),
     }
 }
 

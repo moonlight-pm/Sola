@@ -108,6 +108,9 @@ fn window() -> std::process::ExitCode {
         .app_menu_definition(menu(
             "Conversation",
             vec![
+                item("new_chat", "New Conversation…", Some(KeyCode::N.meta())),
+                item("new_group", "New Group…", Some(KeyCode::N.meta_shift())),
+                MenuItem::Divider,
                 item("attach", "Attach Files…", Some(KeyCode::A.meta_shift())),
                 item("alias", "Set Alias…", None),
                 MenuItem::Divider,
@@ -190,6 +193,7 @@ async fn headless(store: Store, seconds: u64) -> Result<()> {
         engine::Event::Arrived { conversation, .. } => println!("Arrived in {conversation}"),
         engine::Event::Typing { conversation, started, .. } => println!("Typing in {conversation}: {started}"),
         engine::Event::LinkCode(_) => println!("LinkCode"),
+        engine::Event::LookedUp { request_id, .. } => println!("LookedUp {request_id}"),
         other => println!("{other:?}"),
     });
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
