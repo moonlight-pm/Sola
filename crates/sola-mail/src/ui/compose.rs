@@ -306,11 +306,11 @@ impl Compose {
             .height(Length::Fill)
             .style(style::canvas)
             .into();
+        let mut out = stack![pane].width(Length::Fill).height(Length::Fill);
         if self.confirm_discard {
-            stack![pane, self.discard_card()].into()
-        } else {
-            pane
+            out = out.push(self.discard_card());
         }
+        out.into()
     }
 
     /// To / Cc: the field, a bad-address note after a failed Send, and
@@ -748,5 +748,42 @@ mod tests {
         assert_eq!(d.in_reply_to.as_deref(), Some("m1@a.com"));
         assert_eq!(d.references, vec!["<root@a.com>"]);
         assert!(d.body.text().contains("Ana wrote:"));
+    }
+
+    #[test]
+    fn discard_card_preserves_compose_widget_state() {
+        use iced::advanced::widget::tree::{State, Tag, Tree};
+
+        fn collect_ptrs(tree: &Tree, tag: Tag, out: &mut Vec<usize>) {
+            if tree.tag == tag
+                && let State::Some(boxed) = &tree.state
+            {
+                out.push(std::ptr::from_ref(boxed.as_ref()) as *const () as usize);
+            }
+            for child in &tree.children {
+                collect_ptrs(child, tag, out);
+            }
+        }
+
+        let input_tag = Tree::new(&Element::from(text_input::<Msg>("", ""))).tag;
+        let contacts = Contacts::default();
+        let identities = vec!["me@x.com".to_string()];
+        let mut compose = Compose::new(blank("me@x.com".into()));
+        let mut tree = Tree::new(&compose.view(&identities, &contacts));
+        let mut before = Vec::new();
+        collect_ptrs(&tree, input_tag, &mut before);
+        assert!(!before.is_empty());
+
+        compose.confirm_discard = true;
+        tree.diff(&compose.view(&identities, &contacts));
+        let mut during = Vec::new();
+        collect_ptrs(&tree, input_tag, &mut during);
+        assert_eq!(before, during, "showing discard card must keep input state");
+
+        compose.confirm_discard = false;
+        tree.diff(&compose.view(&identities, &contacts));
+        let mut after = Vec::new();
+        collect_ptrs(&tree, input_tag, &mut after);
+        assert_eq!(before, after, "hiding discard card must keep input state");
     }
 }

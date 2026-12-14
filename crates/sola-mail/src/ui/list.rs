@@ -161,22 +161,24 @@ impl App {
             .on_scroll(Msg::ListScrolled)
             .into();
         // The toast floats over the foot of the list: it never resizes it.
-        let pane: Element<'_, Msg> = match self.view_notice() {
-            Some(card) => stack![
-                scroller,
+        // Keep `scroller` unconditionally as child 0 of a `Stack` so showing
+        // or hiding the notice never changes the widget tree shape and resets
+        // `Scrollable`'s internal scroll offset to the top.
+        let mut pane = stack![scroller].width(Length::Fill).height(Length::Fill);
+        if let Some(card) = self.view_notice() {
+            pane = pane.push(
                 container(card)
+                    .width(Length::Fill)
                     .height(Length::Fill)
                     .align_y(Alignment::End)
                     .padding(SPACE_MD),
-            ]
-            .into(),
-            None => scroller,
-        };
+            );
+        }
         container(pane)
             .width(Length::Fixed(LIST_W))
-        .height(Length::Fill)
-        .style(style::raised)
-        .into()
+            .height(Length::Fill)
+            .style(style::raised)
+            .into()
     }
 }
 
