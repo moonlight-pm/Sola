@@ -3,6 +3,7 @@
 
 pub mod bridge;
 mod compose;
+mod lightbox;
 mod list;
 mod style;
 mod thread;
@@ -28,6 +29,7 @@ use crate::engine::{Command, Event, lookup};
 use crate::store::chats::{Bubble, Chat, Id, Recipient};
 use bridge::{store, tell};
 use compose::{Compose, LookupState};
+use lightbox::Lightbox;
 
 pub const APP_ID: &str = "sola-signal";
 /// Messages of a thread shown at first, and added by "Earlier messages".
@@ -90,6 +92,12 @@ pub enum Msg {
     Picker(PickerMsg),
     Unattach(usize),
     Fetch(Id),
+    ViewImage { path: String, name: Option<String> },
+    CloseImage,
+    StepImage(isize),
+    CopyViewedImage,
+    ImageCopied(Result<(), String>),
+    SaveViewedImage,
     OpenFile(String),
     OpenLink(String),
     Earlier,
@@ -118,6 +126,25 @@ enum Wire {
     Offline,
 }
 
+enum Picker {
+    Attach(FilePicker),
+    Save { picker: FilePicker, source: PathBuf },
+}
+
+impl Picker {
+    fn inner(&self) -> &FilePicker {
+        match self {
+            Picker::Attach(picker) | Picker::Save { picker, .. } => picker,
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut FilePicker {
+        match self {
+            Picker::Attach(picker) | Picker::Save { picker, .. } => picker,
+        }
+    }
+}
+
 pub struct App {
     theme: Theme,
     float: sola_kit::FloatState,
@@ -144,9 +171,10 @@ pub struct App {
     typing: TypingState,
     stale_list: bool,
     stale_thread: bool,
-    picker: Option<FilePicker>,
+    picker: Option<Picker>,
     last_dir: Option<PathBuf>,
     compose: Option<Compose>,
+    lightbox: Option<Lightbox>,
     request_seq: u64,
 }
 
@@ -194,6 +222,7 @@ impl App {
             picker: None,
             last_dir: None,
             compose: None,
+            lightbox: None,
             request_seq: 0,
         };
         app.take_account();
@@ -263,10 +292,26 @@ impl App {
         } else {
             Subscription::none()
         };
+        let lightbox_keys = if self.lightbox.is_some() && self.picker.is_none() {
+            event::listen_with(|event, _status, _id| match event {
+                IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
+                    ..
+                }) => Some(Msg::StepImage(-1)),
+                IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+                    ..
+                }) => Some(Msg::StepImage(1)),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             bus_subscription().map(Msg::Bus),
             bridge::events().map(Msg::Engine),
             if self.picker.is_some() { FilePicker::keys().map(Msg::Picker) } else { Subscription::none() },
+            lightbox_keys,
             event::listen_with(|event, _status, _id| match event {
                 IcedEvent::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -307,6 +352,13 @@ impl App {
             Msg::Escape => {
                 if self.picker.is_some() {
                     return Task::none();
+                }
+                if self.lightbox.take().is_some() {
+                    return if self.open.is_some() && self.compose.is_none() {
+                        iced::widget::operation::focus(editor_id())
+                    } else {
+                        Task::none()
+                    };
                 }
                 if self.compose.take().is_some() {
                     return if self.open.is_some() {
@@ -350,6 +402,7 @@ impl App {
                 if !matches!(self.linked, Linked::Yes) {
                     return Task::none();
                 }
+                self.lightbox = None;
                 self.aliasing = None;
                 self.picked = None;
                 self.people = store().recipients().unwrap_or_default();
@@ -360,6 +413,7 @@ impl App {
                 if !matches!(self.linked, Linked::Yes) {
                     return Task::none();
                 }
+                self.lightbox = None;
                 self.aliasing = None;
                 self.picked = None;
                 self.people = store().recipients().unwrap_or_default();
@@ -533,7 +587,7 @@ impl App {
                 if let Some(dir) = self.last_dir.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from)) {
                     picker = picker.start_dir(dir);
                 }
-                self.picker = Some(picker);
+                self.picker = Some(Picker::Attach(picker));
             }
             Msg::Picker(msg) => return self.on_picker(msg),
             Msg::Unattach(index) => {
@@ -542,6 +596,56 @@ impl App {
                 }
             }
             Msg::Fetch(attachment) => tell(Command::Fetch { attachment }),
+            Msg::ViewImage { path, name } => {
+                self.picked = None;
+                self.lightbox = Some(Lightbox::open(path, name));
+            }
+            Msg::CloseImage => {
+                self.lightbox = None;
+                if self.open.is_some() && self.compose.is_none() {
+                    return iced::widget::operation::focus(editor_id());
+                }
+            }
+            Msg::StepImage(delta) => {
+                if let Some(current) = &self.lightbox {
+                    let images = lightbox::thread_images(&self.thread);
+                    if let Some((path, name)) = lightbox::step(&images, &current.path, delta) {
+                        self.lightbox = Some(Lightbox::open(path, name));
+                    }
+                }
+            }
+            Msg::CopyViewedImage => {
+                if let Some(lightbox) = &self.lightbox {
+                    let path = PathBuf::from(&lightbox.path);
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                sola_kit::clipboard::write_image_path(&path).map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        Msg::ImageCopied,
+                    );
+                }
+            }
+            Msg::ImageCopied(result) => match result {
+                Ok(()) => {
+                    if let Some(lightbox) = &mut self.lightbox {
+                        lightbox.copied = true;
+                    }
+                }
+                Err(e) => tracing::warn!("copying image to clipboard: {e}"),
+            },
+            Msg::SaveViewedImage => {
+                if let Some(lightbox) = &self.lightbox {
+                    let mut picker = FilePicker::save().title("Save image").suggested_name(lightbox.suggested_name());
+                    if let Some(dir) = self.last_dir.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from)) {
+                        picker = picker.start_dir(dir);
+                    }
+                    self.picker = Some(Picker::Save { picker, source: PathBuf::from(&lightbox.path) });
+                }
+            }
             Msg::OpenFile(path) => sola_kit::opener::open(&path),
             Msg::OpenLink(url) => sola_kit::opener::open(&url),
             Msg::Earlier => {
@@ -581,7 +685,7 @@ impl App {
             Msg::Pasted(Offer::Text(text)) => return self.menu_edit(MenuEdit::Paste(text)),
             Msg::Pasted(Offer::Image { bytes, filename, .. }) => {
                 // A picture goes with a new message, not into an edit of one.
-                if self.compose.is_none() && self.open.is_some() && self.editing.is_none() {
+                if self.lightbox.is_none() && self.compose.is_none() && self.open.is_some() && self.editing.is_none() {
                     match keep_pasted(&bytes, &filename) {
                         Ok(path) => self.files.push(path),
                         Err(e) => tracing::error!("keeping a pasted picture: {e:#}"),
@@ -614,20 +718,25 @@ impl App {
                 self.keep_draft();
                 iced::exit()
             }
-            "cut" => self.menu_edit(MenuEdit::Cut),
+            "cut" if self.lightbox.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::Cut),
+            "copy" if self.lightbox.is_some() && self.picker.is_none() => self.update(Msg::CopyViewedImage),
             "copy" => self.menu_edit(MenuEdit::Copy),
-            "paste" => paste(),
-            "select_all" => self.menu_edit(MenuEdit::SelectAll),
-            "find" => iced::widget::operation::focus(search_id()),
+            "paste" if self.lightbox.is_none() || self.picker.is_some() => paste(),
+            "select_all" if self.lightbox.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::SelectAll),
+            "find" if self.lightbox.is_none() => iced::widget::operation::focus(search_id()),
             "new_chat" => self.update(Msg::NewChat),
             "new_group" => self.update(Msg::NewGroup),
-            "attach" if self.open.is_some() && self.compose.is_none() => self.update(Msg::Attach),
-            "alias" if self.compose.is_none() => self.update(Msg::Alias),
+            "attach" if self.open.is_some() && self.compose.is_none() && self.lightbox.is_none() => self.update(Msg::Attach),
+            "alias" if self.compose.is_none() && self.lightbox.is_none() => self.update(Msg::Alias),
             "connect" => {
                 tell(Command::Connect);
                 Task::none()
             }
-            _ => match (action.strip_prefix("timer:").and_then(|s| s.parse().ok()), self.open, self.compose.is_none()) {
+            _ => match (
+                action.strip_prefix("timer:").and_then(|s| s.parse().ok()),
+                self.open,
+                self.compose.is_none() && self.lightbox.is_none(),
+            ) {
                 (Some(seconds), Some(conversation), true) => {
                     tell(Command::SetTimer { conversation, seconds });
                     Task::none()
@@ -645,7 +754,7 @@ impl App {
 
     fn on_menu_edited(&mut self, edit: MenuEdit, done: Option<MenuEdited>) -> Task<Msg> {
         let Some(done) = done else {
-            if self.compose.is_some() || self.open.is_none() {
+            if self.lightbox.is_some() || self.compose.is_some() || self.open.is_none() {
                 return Task::none();
             }
             return match edit {
@@ -710,6 +819,7 @@ impl App {
                 self.linked = Linked::No { code: None, failed: None };
                 self.open = None;
                 self.compose = None;
+                self.lightbox = None;
                 self.typing.clear();
                 tell(Command::Link { device_name: DEVICE_NAME.into() });
             }
@@ -836,6 +946,7 @@ impl App {
 
     fn open_conversation(&mut self, conversation: Id) -> Task<Msg> {
         self.compose = None;
+        self.lightbox = None;
         if self.open == Some(conversation) {
             return iced::widget::operation::focus(editor_id());
         }
@@ -880,21 +991,43 @@ impl App {
     }
 
     fn on_picker(&mut self, msg: PickerMsg) -> Task<Msg> {
-        let Some(picker) = self.picker.as_mut() else { return Task::none() };
-        let outcome = picker.update(msg);
-        let follow = picker.scroll_task().map(Msg::Picker);
-        let picked = match outcome {
-            Some(Outcome::Cancelled) => Vec::new(),
-            Some(Outcome::Picked(path)) => vec![path],
-            Some(Outcome::PickedMany(paths)) => paths,
-            None => return follow,
-        };
-        if let Some(dir) = picked.first().and_then(|path| path.parent()) {
-            self.last_dir = Some(dir.to_path_buf());
+        let Some(active) = self.picker.as_mut() else { return Task::none() };
+        let outcome = active.inner_mut().update(msg);
+        let follow = active.inner_mut().scroll_task().map(Msg::Picker);
+        let Some(outcome) = outcome else { return follow };
+        let Some(active) = self.picker.take() else { return Task::none() };
+        match (active, outcome) {
+            (Picker::Attach(_), Outcome::Cancelled) => iced::widget::operation::focus(editor_id()),
+            (Picker::Attach(_), Outcome::Picked(path)) => {
+                if let Some(dir) = path.parent() {
+                    self.last_dir = Some(dir.to_path_buf());
+                }
+                self.files.push(path);
+                iced::widget::operation::focus(editor_id())
+            }
+            (Picker::Attach(_), Outcome::PickedMany(paths)) => {
+                if let Some(dir) = paths.first().and_then(|path| path.parent()) {
+                    self.last_dir = Some(dir.to_path_buf());
+                }
+                self.files.extend(paths);
+                iced::widget::operation::focus(editor_id())
+            }
+            (Picker::Save { source, .. }, Outcome::Picked(dest)) => {
+                if let Some(dir) = dest.parent() {
+                    self.last_dir = Some(dir.to_path_buf());
+                }
+                match std::fs::copy(&source, &dest) {
+                    Ok(_) => {
+                        if let Some(lightbox) = &mut self.lightbox {
+                            lightbox.saved = true;
+                        }
+                    }
+                    Err(e) => tracing::warn!("saving image to {}: {e}", dest.display()),
+                }
+                Task::none()
+            }
+            (Picker::Save { .. }, _) => Task::none(),
         }
-        self.files.extend(picked);
-        self.picker = None;
-        iced::widget::operation::focus(editor_id())
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
@@ -910,6 +1043,10 @@ impl App {
         };
         let body: Element<'_, Msg> =
             container(content).width(Length::Fill).height(Length::Fill).style(style::canvas).into();
+        let body: Element<'_, Msg> = match &self.lightbox {
+            Some(lightbox) => iced::widget::stack![body, self.view_lightbox(lightbox)].into(),
+            None => body,
+        };
         let framed = sola_kit::window_frame(
             self.float.chrome_any(),
             self.frame_title(),
@@ -919,7 +1056,7 @@ impl App {
             body,
         );
         match &self.picker {
-            Some(picker) => iced::widget::stack![framed, picker.overlay().map(Msg::Picker)].into(),
+            Some(picker) => iced::widget::stack![framed, picker.inner().overlay().map(Msg::Picker)].into(),
             None => framed,
         }
     }

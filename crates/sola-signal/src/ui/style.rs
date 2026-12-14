@@ -201,6 +201,49 @@ pub fn action_row(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Dark backdrop for the in-app image viewer (readable in both light and dark themes).
+pub fn lightbox_scrim(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.05, 0.88))),
+        text_color: Some(Color::WHITE),
+        ..container::Style::default()
+    }
+}
+
+/// Top control bar inside the in-app image viewer.
+pub fn lightbox_bar(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.08, 0.08, 0.09, 0.92))),
+        text_color: Some(Color::WHITE),
+        border: Border { color: Color::from_rgba(1.0, 1.0, 1.0, 0.10), width: 0.0, radius: 0.0.into() },
+        ..container::Style::default()
+    }
+}
+
+/// Hairline divider under the lightbox top bar.
+pub fn lightbox_hairline(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.12))),
+        ..container::Style::default()
+    }
+}
+
+/// Compact button in the dark lightbox top bar.
+pub fn lightbox_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Hovered => (Color::from_rgba(1.0, 1.0, 1.0, 0.14), Color::WHITE),
+        button::Status::Pressed => (Color::from_rgba(1.0, 1.0, 1.0, 0.22), Color::WHITE),
+        button::Status::Disabled => (Color::TRANSPARENT, Color::from_rgba(1.0, 1.0, 1.0, 0.35)),
+        button::Status::Active => (Color::from_rgba(1.0, 1.0, 1.0, 0.06), Color::WHITE),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color,
+        border: Border { radius: RADIUS_MD.into(), width: 1.0, color: Color::from_rgba(1.0, 1.0, 1.0, 0.14) },
+        ..button::Style::default()
+    }
+}
+
 /// The paper the code to scan is drawn on: white whatever the theme, so a
 /// phone reads it.
 pub fn paper(_theme: &Theme) -> container::Style {

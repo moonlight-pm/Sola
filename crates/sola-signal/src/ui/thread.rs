@@ -297,11 +297,20 @@ impl App {
                 let extension = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
                 // A picture shows as itself, any other file by its name.
                 let what: Element<'_, Msg> = match extension.as_str() {
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" => image(image::Handle::from_path(file))
-                        .height(ATTACHED)
-                        .content_fit(ContentFit::Contain)
-                        .border_radius(RADIUS_SM)
-                        .into(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" => {
+                        let thumb = image(image::Handle::from_path(file))
+                            .height(ATTACHED)
+                            .content_fit(ContentFit::Contain)
+                            .border_radius(RADIUS_SM);
+                        button(thumb)
+                            .on_press(Msg::ViewImage {
+                                path: file.to_string_lossy().into_owned(),
+                                name: Some(name.to_owned()),
+                            })
+                            .padding(0)
+                            .style(style::bare)
+                            .into()
+                    }
                     _ => kit_text::caption(name).into(),
                 };
                 files = files.push(
@@ -418,7 +427,10 @@ fn view_attachment(attachment: &Attachment, outgoing: bool) -> Element<'_, Msg> 
             .height(h)
             .content_fit(ContentFit::Contain)
             .border_radius(RADIUS_LG);
-        let open = button(picture).on_press(Msg::OpenFile(path.clone())).padding(0).style(style::bare);
+        let open = button(picture)
+            .on_press(Msg::ViewImage { path: path.clone(), name: attachment.file_name.clone() })
+            .padding(0)
+            .style(style::bare);
         // As far from the bubble's top and bottom as from its sides.
         return container(open).padding(Padding::from([SPACE_SM, 0.0])).into();
     }
