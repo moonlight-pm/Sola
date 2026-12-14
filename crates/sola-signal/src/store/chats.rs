@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use libsignal_core::Aci;
+use libsignal_core::{Aci, Pni, ServiceId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Store;
@@ -45,6 +45,7 @@ pub enum Kind {
 pub struct Recipient {
     pub id: Id,
     pub aci: Option<Aci>,
+    pub pni: Option<Pni>,
     pub number: Option<String>,
     pub profile_key: Option<Vec<u8>>,
     /// The name we gave them here. It is this device's alone.
@@ -56,6 +57,11 @@ pub struct Recipient {
 }
 
 impl Recipient {
+    /// The Signal service id to reach them by: their ACI when known, else PNI.
+    pub fn service_id(&self) -> Option<ServiceId> {
+        self.aci.map(ServiceId::from).or_else(|| self.pni.map(ServiceId::from))
+    }
+
     /// The name to show: our alias for them, else their own.
     pub fn name(&self) -> String {
         self.alias.clone().filter(|alias| !alias.is_empty()).unwrap_or_else(|| self.own_name())
@@ -89,6 +95,8 @@ pub struct Group {
     /// -1 until its state has been fetched.
     pub revision: i64,
     pub members: Vec<Id>,
+    /// Invited members whose profile key is not yet in the group state.
+    pub pending_members: Vec<Id>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +188,9 @@ pub struct Chat {
     /// The last message, as one line.
     pub preview: String,
     pub preview_outgoing: bool,
+    /// For groups: active and invited (pending profile key) member counts.
+    pub member_count: u32,
+    pub pending_count: u32,
 }
 
 /// One message as the thread shows it.
@@ -220,18 +231,19 @@ fn recipient_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recipient> {
     Ok(Recipient {
         id: row.get(0)?,
         aci: row.get::<_, Option<String>>(1)?.and_then(|aci| Aci::parse_from_service_id_string(&aci)),
-        number: row.get(2)?,
-        profile_key: row.get(3)?,
-        contact_name: row.get(4)?,
-        profile_name: row.get(5)?,
-        profile_at: row.get::<_, i64>(6)? as u64,
-        blocked: row.get(7)?,
-        alias: row.get(8)?,
+        pni: row.get::<_, Option<String>>(2)?.and_then(|pni| Pni::parse_from_service_id_string(&pni)),
+        number: row.get(3)?,
+        profile_key: row.get(4)?,
+        contact_name: row.get(5)?,
+        profile_name: row.get(6)?,
+        profile_at: row.get::<_, i64>(7)? as u64,
+        blocked: row.get(8)?,
+        alias: row.get(9)?,
     })
 }
 
 const RECIPIENT: &str =
-    "SELECT id, aci, number, profile_key, contact_name, profile_name, profile_at, blocked, alias FROM recipients";
+    "SELECT id, aci, pni, number, profile_key, contact_name, profile_name, profile_at, blocked, alias FROM recipients";
 
 fn attachment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     Ok(Attachment {
@@ -273,6 +285,73 @@ impl Store {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO recipients (aci) VALUES (?1)", [&aci])?;
         Ok(db.query_row("SELECT id FROM recipients WHERE aci = ?1", [&aci], |row| row.get(0))?)
+    }
+
+    /// The row for a phone-number identity, made if it is new.
+    pub fn recipient_for_pni(&self, pni: Pni) -> Result<Id> {
+        let pni = pni.service_id_string();
+        let db = self.db();
+        db.execute("INSERT OR IGNORE INTO recipients (pni) VALUES (?1)", [&pni])?;
+        Ok(db.query_row("SELECT id FROM recipients WHERE pni = ?1", [&pni], |row| row.get(0))?)
+    }
+
+    /// The row for either an ACI or a PNI.
+    pub fn recipient_for_service_id(&self, id: ServiceId) -> Result<Id> {
+        match id {
+            ServiceId::Aci(aci) => self.recipient_for(aci),
+            ServiceId::Pni(pni) => self.recipient_for_pni(pni),
+        }
+    }
+
+    /// Attach a PNI to an existing recipient if unset and unused elsewhere.
+    pub fn set_pni(&self, id: Id, pni: Pni) -> Result<()> {
+        let pni = pni.service_id_string();
+        self.db().execute("UPDATE OR IGNORE recipients SET pni = ?2 WHERE id = ?1 AND pni IS NULL", params![id, pni])?;
+        Ok(())
+    }
+
+    /// Record a phone number when the recipient has none yet.
+    pub fn set_number_if_none(&self, id: Id, number: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE recipients SET number = ?2 WHERE id = ?1 AND coalesce(number, '') = ''",
+            params![id, number],
+        )?;
+        Ok(())
+    }
+
+    /// Keep a directory/username lookup result: prefer the ACI row, fall back
+    /// to the PNI row if the account hides its ACI by phone number.
+    pub fn recipient_for_lookup(&self, number: Option<&str>, aci: Option<Aci>, pni: Option<Pni>) -> Result<Option<Id>> {
+        let id = match (aci, pni) {
+            (Some(aci), pni) => {
+                let id = self.recipient_for(aci)?;
+                if let Some(pni) = pni {
+                    self.set_pni(id, pni)?;
+                }
+                id
+            }
+            (None, Some(pni)) => self.recipient_for_pni(pni)?,
+            (None, None) => return Ok(None),
+        };
+        if let Some(number) = number.filter(|n| !n.is_empty()) {
+            self.set_number_if_none(id, number)?;
+        }
+        Ok(Some(id))
+    }
+
+    /// Find an existing reachable recipient by exact E.164 phone number.
+    pub fn find_recipient_by_number(&self, number: &str) -> Result<Option<Recipient>> {
+        Ok(self
+            .db()
+            .query_row(
+                &format!(
+                    "{RECIPIENT} WHERE number = ?1 AND (aci IS NOT NULL OR pni IS NOT NULL)
+                     ORDER BY aci IS NULL, id LIMIT 1"
+                ),
+                [number],
+                recipient_row,
+            )
+            .optional()?)
     }
 
     pub fn recipient(&self, id: Id) -> Result<Recipient> {
@@ -363,19 +442,31 @@ impl Store {
         let (master_key, revision) = db
             .query_row("SELECT master_key, revision FROM groups WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
             .context("group")?;
-        let mut query = db.prepare("SELECT recipient FROM group_members WHERE grp = ?1 ORDER BY recipient")?;
-        let members = query.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(Group { master_key, revision, members })
+        let mut query = db.prepare("SELECT recipient, pending FROM group_members WHERE grp = ?1 ORDER BY recipient")?;
+        let mut members = Vec::new();
+        let mut pending_members = Vec::new();
+        for row in query.query_map([id], |row| Ok((row.get::<_, Id>(0)?, row.get::<_, bool>(1)?)))? {
+            let (recipient, pending) = row?;
+            if pending {
+                pending_members.push(recipient);
+            } else {
+                members.push(recipient);
+            }
+        }
+        Ok(Group { master_key, revision, members, pending_members })
     }
 
     /// A group's state as the server has it.
-    pub fn set_group(&self, id: Id, revision: u32, title: &str, members: &[Id]) -> Result<()> {
+    pub fn set_group(&self, id: Id, revision: u32, title: &str, members: &[Id], pending_members: &[Id]) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute("UPDATE groups SET revision = ?2, title = ?3 WHERE id = ?1", params![id, revision, title])?;
         tx.execute("DELETE FROM group_members WHERE grp = ?1", [id])?;
         for member in members {
-            tx.execute("INSERT OR IGNORE INTO group_members (grp, recipient) VALUES (?1, ?2)", params![id, member])?;
+            tx.execute("INSERT OR IGNORE INTO group_members (grp, recipient, pending) VALUES (?1, ?2, 0)", params![id, member])?;
+        }
+        for pending in pending_members {
+            tx.execute("INSERT OR IGNORE INTO group_members (grp, recipient, pending) VALUES (?1, ?2, 1)", params![id, pending])?;
         }
         tx.commit()?;
         Ok(())
@@ -794,7 +885,9 @@ impl Store {
                     c.muted_until, c.expire_timer, c.draft,
                     last.body, last.outgoing, last.deleted,
                     (SELECT count(*) FROM attachments a WHERE a.message = last.id),
-                    CASE WHEN nullif(r.alias, '') IS NOT NULL THEN {own} END
+                    CASE WHEN nullif(r.alias, '') IS NOT NULL THEN {own} END,
+                    (SELECT count(*) FROM group_members gm WHERE gm.grp = c.grp AND gm.pending = 0),
+                    (SELECT count(*) FROM group_members gm WHERE gm.grp = c.grp AND gm.pending = 1)
              FROM conversations c
              LEFT JOIN groups g ON g.id = c.grp
              LEFT JOIN recipients r ON r.id = c.recipient
@@ -828,6 +921,8 @@ impl Store {
                     draft: row.get(8)?,
                     preview,
                     preview_outgoing: row.get::<_, Option<bool>>(10)?.unwrap_or(false),
+                    member_count: row.get(14)?,
+                    pending_count: row.get(15)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -962,6 +1057,35 @@ mod tests {
         store.set_alias(ada, " ").unwrap();
         assert_eq!(store.recipient(ada).unwrap().name(), "Ada King");
         assert_eq!((chat().title.as_str(), chat().own_name), ("Ada King", None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lookups_keep_pni_and_groups_track_pending_members() {
+        let dir = std::env::temp_dir().join(format!("sola-signal-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&dir.join("signal.db")).unwrap();
+        let aci = Aci::from(uuid::Uuid::from_u128(0x1111));
+        let pni = Pni::from(uuid::Uuid::from_u128(0x2222));
+        let pni_only = Pni::from(uuid::Uuid::from_u128(0x3333));
+
+        let alice = store.recipient_for_lookup(Some("+15550101"), Some(aci), Some(pni)).unwrap().unwrap();
+        let bob = store.recipient_for_lookup(Some("+15550102"), None, Some(pni_only)).unwrap().unwrap();
+        assert_eq!(store.recipient(alice).unwrap().service_id(), Some(ServiceId::Aci(aci)));
+        assert_eq!(store.recipient(alice).unwrap().pni, Some(pni));
+        assert_eq!(store.recipient(bob).unwrap().service_id(), Some(ServiceId::Pni(pni_only)));
+        assert_eq!(store.recipient(bob).unwrap().name(), "+15550102");
+        assert_eq!(store.find_recipient_by_number("+15550102").unwrap().unwrap().id, bob);
+
+        let group = store.group_for(&[1; 32], &[2; 32]).unwrap();
+        store.set_group(group, 0, "Team", &[alice], &[alice, bob]).unwrap();
+        let loaded = store.group(group).unwrap();
+        assert_eq!(loaded.members, [alice]);
+        assert_eq!(loaded.pending_members, [bob]);
+
+        let conversation = store.conversation_in(group).unwrap();
+        store.open_conversation(conversation, 100).unwrap();
+        let chat = store.chats().unwrap().remove(0);
+        assert_eq!((chat.member_count, chat.pending_count), (1, 1));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

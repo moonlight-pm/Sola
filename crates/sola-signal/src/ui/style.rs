@@ -156,6 +156,94 @@ pub fn card(theme: &Theme) -> container::Style {
     }
 }
 
+/// A selected member chip in the new-group form.
+pub fn chip(theme: &Theme) -> container::Style {
+    let p = theme.extended_palette();
+    container::Style {
+        background: Some(Background::Color(p.background.strong.color)),
+        text_color: Some(p.background.base.text),
+        border: Border { radius: RADIUS_PILL.into(), width: 1.0, color: mix_white(raised_color(theme), HAIRLINE_A) },
+        ..container::Style::default()
+    }
+}
+
+/// The selection mark on a contact row when picking group members.
+pub fn checkbox(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = theme.extended_palette();
+        let (fill, border_color) = if selected {
+            (Some(Background::Color(p.primary.base.color)), p.primary.base.color)
+        } else {
+            (None, mix_white(raised_color(theme), HAIRLINE_A * 2.0))
+        };
+        container::Style {
+            background: fill,
+            text_color: Some(if selected { on_color(p.primary.base.color) } else { p.background.base.text }),
+            border: Border { radius: 5.0.into(), width: 1.5, color: border_color },
+            ..container::Style::default()
+        }
+    }
+}
+
+/// A clickable card row (e.g. "Find +1… on Signal").
+pub fn action_row(theme: &Theme, status: button::Status) -> button::Style {
+    let p = theme.extended_palette();
+    let raised = raised_color(theme);
+    let fill = match status {
+        button::Status::Hovered | button::Status::Pressed => p.background.strong.color,
+        _ => mix_white(raised, 0.04),
+    };
+    button::Style {
+        background: Some(Background::Color(fill)),
+        text_color: p.background.base.text,
+        border: Border { radius: RADIUS_MD.into(), width: 1.0, color: mix_white(raised, HAIRLINE_A) },
+        ..button::Style::default()
+    }
+}
+
+/// Dark backdrop for the in-app image viewer (readable in both light and dark themes).
+pub fn lightbox_scrim(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.05, 0.88))),
+        text_color: Some(Color::WHITE),
+        ..container::Style::default()
+    }
+}
+
+/// Top control bar inside the in-app image viewer.
+pub fn lightbox_bar(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.08, 0.08, 0.09, 0.92))),
+        text_color: Some(Color::WHITE),
+        border: Border { color: Color::from_rgba(1.0, 1.0, 1.0, 0.10), width: 0.0, radius: 0.0.into() },
+        ..container::Style::default()
+    }
+}
+
+/// Hairline divider under the lightbox top bar.
+pub fn lightbox_hairline(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.12))),
+        ..container::Style::default()
+    }
+}
+
+/// Compact button in the dark lightbox top bar.
+pub fn lightbox_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Hovered => (Color::from_rgba(1.0, 1.0, 1.0, 0.14), Color::WHITE),
+        button::Status::Pressed => (Color::from_rgba(1.0, 1.0, 1.0, 0.22), Color::WHITE),
+        button::Status::Disabled => (Color::TRANSPARENT, Color::from_rgba(1.0, 1.0, 1.0, 0.35)),
+        button::Status::Active => (Color::from_rgba(1.0, 1.0, 1.0, 0.06), Color::WHITE),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color,
+        border: Border { radius: RADIUS_MD.into(), width: 1.0, color: Color::from_rgba(1.0, 1.0, 1.0, 0.14) },
+        ..button::Style::default()
+    }
+}
+
 /// The paper the code to scan is drawn on: white whatever the theme, so a
 /// phone reads it.
 pub fn paper(_theme: &Theme) -> container::Style {

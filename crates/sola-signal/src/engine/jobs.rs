@@ -92,8 +92,19 @@ async fn run(shared: &Shared, job: Job, more: &mpsc::UnboundedSender<Job>) -> Re
 /// Read a group's state from the server into the store. Answers with its
 /// conversation.
 pub async fn group(shared: &Shared, id: Id, more: &mpsc::UnboundedSender<Job>) -> Result<Id> {
+    let state = groups::fetch(shared, &shared.store.group(id)?.master_key).await?;
+    store_group(shared, id, &state, more)
+}
+
+/// Write a decrypted group state into the store and queue profile fetches for
+/// newly discovered keys. Answers with the group's conversation.
+pub fn store_group(
+    shared: &Shared,
+    id: Id,
+    state: &groups::State,
+    more: &mpsc::UnboundedSender<Job>,
+) -> Result<Id> {
     let store = &shared.store;
-    let state = groups::fetch(shared, &store.group(id)?.master_key).await?;
     let mut members = Vec::new();
     for (aci, key) in &state.members {
         let member = store.recipient_for(*aci)?;
@@ -105,7 +116,11 @@ pub async fn group(shared: &Shared, id: Id, more: &mpsc::UnboundedSender<Job>) -
         }
         members.push(member);
     }
-    store.set_group(id, state.revision, &state.title, &members)?;
+    let mut pending = Vec::new();
+    for service_id in &state.pending_members {
+        pending.push(store.recipient_for_service_id(*service_id)?);
+    }
+    store.set_group(id, state.revision, &state.title, &members, &pending)?;
     let conversation = store.conversation_in(id)?;
     store.set_timer(conversation, state.timer, 1)?;
     Ok(conversation)

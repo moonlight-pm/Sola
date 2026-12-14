@@ -118,8 +118,20 @@ fn take(shared: &Shared, record: StorageRecord, more: &mpsc::UnboundedSender<Job
     match record.record {
         Some(storage_record::Record::Contact(contact)) => {
             let aci = (!contact.aci_binary.is_empty()).then_some(contact.aci_binary.as_slice());
-            let Some(aci) = inbox::aci(aci, Some(&contact.aci)) else { return Ok(()) };
-            let id = store.recipient_for(aci)?;
+            let pni = (!contact.pni_binary.is_empty()).then_some(contact.pni_binary.as_slice());
+            let aci = inbox::aci(aci, Some(&contact.aci));
+            let pni = inbox::pni(pni, Some(&contact.pni));
+            let id = match (aci, pni) {
+                (Some(aci), pni) => {
+                    let id = store.recipient_for(aci)?;
+                    if let Some(pni) = pni {
+                        store.set_pni(id, pni)?;
+                    }
+                    id
+                }
+                (None, Some(pni)) => store.recipient_for_pni(pni)?,
+                (None, None) => return Ok(()),
+            };
             let join = |given: &str, family: &str| {
                 let name = format!("{given} {family}").trim().to_owned();
                 (!name.is_empty()).then_some(name)

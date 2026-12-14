@@ -36,12 +36,18 @@ pub fn seed(store: &Store) -> Result<()> {
     store.save_link(&Linked { account, pre_keys: vec![pre_keys] })?;
     store.set_contact(me, None, Some("You"))?;
 
-    let person = |name: &str| -> Result<Id> {
+    let person = |name: &str, number: Option<&str>| -> Result<Id> {
         let id = store.recipient_for(Aci::from(uuid::Uuid::new_v4()))?;
-        store.set_contact(id, None, Some(name))?;
+        store.set_contact(id, number, Some(name))?;
         Ok(id)
     };
-    let (ada, grace, linus, margaret) = (person("Ada Lovelace")?, person("Grace Hopper")?, person("Linus")?, person("Margaret Hamilton")?);
+    let (ada, grace, linus, margaret, _alan) = (
+        person("Ada Lovelace", Some("+15550101"))?,
+        person("Grace Hopper", Some("+15550102"))?,
+        person("Linus", Some("+15550103"))?,
+        person("Margaret Hamilton", Some("+15550104"))?,
+        person("Alan Turing", Some("+15550199"))?,
+    );
     let start = now() - 26 * 60 * MINUTE;
     let say = |conversation: Id, sender: Id, minutes: u64, body: &str, more: NewMessage| -> Result<Id> {
         let at = start + minutes * MINUTE;
@@ -86,7 +92,7 @@ pub fn seed(store: &Store) -> Result<()> {
     say(with_ada, ada, 1555, "Exactly so. Shall we write it up tomorrow?", NewMessage { unread: true, ..plain() })?;
 
     let group = store.group_for(&[7; 32], &[8; 32])?;
-    store.set_group(group, 3, "Compiler Club", &[me, grace, linus, margaret])?;
+    store.set_group(group, 3, "Compiler Club", &[me, grace, linus, margaret], &[])?;
     let club = store.conversation_in(group)?;
     say(club, grace, 1400, "I found an actual bug in the relay. A moth.", plain())?;
     let moth = say(club, linus, 1402, "Tape it into the log book.", plain())?;

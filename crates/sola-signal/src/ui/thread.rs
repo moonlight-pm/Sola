@@ -24,17 +24,30 @@ const PICTURE: f32 = 320.0;
 const ATTACHED: f32 = 64.0;
 /// The field an alias is written in.
 const ALIAS_W: f32 = 240.0;
+/// Fixed-height slot under the thread for typing status so bubbles never shift.
+const TYPING_H: f32 = 22.0;
 const QUICK: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 impl App {
     pub(super) fn view_thread(&self) -> Element<'_, Msg> {
         let Some(chat) = self.open_chat() else {
-            return container(kit_text::body("Pick a conversation").style(kit_text::muted))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into();
+            return container(
+                column![
+                    kit_text::body("Pick a conversation").style(kit_text::muted),
+                    row![
+                        kit_btn::labeled_sm("New Conversation", kit_btn::secondary).on_press(Msg::NewChat),
+                        kit_btn::labeled_sm("New Group", kit_btn::secondary).on_press(Msg::NewGroup),
+                    ]
+                    .spacing(SPACE_SM),
+                ]
+                .spacing(SPACE_MD)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
         };
 
         let mut heading = row![avatar(chat.id, &chat.title, 28.0)].spacing(SPACE_MD).align_y(Alignment::Center);
@@ -61,6 +74,13 @@ impl App {
                 if let Some(own) = &chat.own_name {
                     heading = heading.push(kit_text::caption(own.as_str()).style(kit_text::muted));
                 }
+                if chat.group && (chat.member_count > 0 || chat.pending_count > 0) {
+                    let summary = match (chat.member_count, chat.pending_count) {
+                        (m, 0) => format!("{m} {}", if m == 1 { "member" } else { "members" }),
+                        (m, p) => format!("{m} {} · {p} invited", if m == 1 { "member" } else { "members" }),
+                    };
+                    heading = heading.push(kit_text::caption(summary).style(kit_text::muted));
+                }
             }
         }
         if chat.expire_timer > 0 {
@@ -77,7 +97,9 @@ impl App {
         }
         let bar = container(heading).height(BAR_H).padding(Padding::from([0.0, SPACE_LG])).center_y(BAR_H);
 
-        let mut messages = column![].spacing(SPACE_SM).padding(Padding::from([SPACE_MD, SPACE_LG]));
+        let mut messages = column![]
+            .spacing(SPACE_SM)
+            .padding(Padding { top: SPACE_MD, right: SPACE_LG, bottom: SPACE_XS, left: SPACE_LG });
         if self.thread.len() as u32 >= self.limit {
             messages = messages.push(
                 container(kit_btn::labeled_sm("Earlier Messages", kit_btn::ghost).on_press(Msg::Earlier))
@@ -103,14 +125,22 @@ impl App {
             messages = messages.push(self.view_bubble(bubble, named));
             before = Some(bubble);
         }
-        if let Some((_, who, _)) = self.typing.as_ref().filter(|(conversation, ..)| *conversation == chat.id) {
-            messages = messages.push(kit_text::caption(format!("{who} is typing…")).style(kit_text::muted));
-        }
+
+        let typing: Element<'_, Msg> = match self.typing.label(chat.id) {
+            Some(label) => kit_text::caption(label).style(kit_text::muted).into(),
+            None => Space::new().height(0).into(),
+        };
+        let typing_bar = container(typing)
+            .height(TYPING_H)
+            .width(Length::Fill)
+            .padding(Padding::from([0.0, SPACE_LG]))
+            .center_y(TYPING_H);
 
         column![
             bar,
             h_hairline(),
             scroll::scrollable(messages).id(thread_id()).anchor_bottom().height(Length::Fill).width(Length::Fill),
+            typing_bar,
             h_hairline(),
             self.view_composer(),
         ]
@@ -267,11 +297,20 @@ impl App {
                 let extension = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
                 // A picture shows as itself, any other file by its name.
                 let what: Element<'_, Msg> = match extension.as_str() {
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" => image(image::Handle::from_path(file))
-                        .height(ATTACHED)
-                        .content_fit(ContentFit::Contain)
-                        .border_radius(RADIUS_SM)
-                        .into(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" => {
+                        let thumb = image(image::Handle::from_path(file))
+                            .height(ATTACHED)
+                            .content_fit(ContentFit::Contain)
+                            .border_radius(RADIUS_SM);
+                        button(thumb)
+                            .on_press(Msg::ViewImage {
+                                path: file.to_string_lossy().into_owned(),
+                                name: Some(name.to_owned()),
+                            })
+                            .padding(0)
+                            .style(style::bare)
+                            .into()
+                    }
                     _ => kit_text::caption(name).into(),
                 };
                 files = files.push(
@@ -388,7 +427,10 @@ fn view_attachment(attachment: &Attachment, outgoing: bool) -> Element<'_, Msg> 
             .height(h)
             .content_fit(ContentFit::Contain)
             .border_radius(RADIUS_LG);
-        let open = button(picture).on_press(Msg::OpenFile(path.clone())).padding(0).style(style::bare);
+        let open = button(picture)
+            .on_press(Msg::ViewImage { path: path.clone(), name: attachment.file_name.clone() })
+            .padding(0)
+            .style(style::bare);
         // As far from the bubble's top and bottom as from its sides.
         return container(open).padding(Padding::from([SPACE_SM, 0.0])).into();
     }

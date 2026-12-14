@@ -4,12 +4,15 @@
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Length, Padding};
 use sola_kit::components::badge::count_mark;
+use sola_kit::components::icon::icon_handle;
 use sola_kit::components::scroll;
 use sola_kit::components::style::{BAR_H, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
 use sola_kit::components::text as kit_text;
 use sola_kit::components::text_input::text_input;
+use sola_kit::components::toolbar::toolbar_icon_tip;
 use sola_kit::fonts;
 
+use super::compose::{contact_matches, display_name, is_contact, subtitle};
 use super::{App, Msg, search_id, style, when};
 use crate::store::chats::{Chat, Id, Recipient};
 
@@ -38,13 +41,18 @@ pub fn avatar<'a>(seed: Id, name: &str, size: f32) -> Element<'a, Msg> {
 
 impl App {
     pub(super) fn view_list(&self) -> Element<'_, Msg> {
-        let field = text_input("Search or start a conversation", &self.search)
+        let field = text_input("Search", &self.search)
             .id(search_id())
             .on_input(Msg::Search)
             .size(13)
             .padding(Padding::from([5, 9]))
             .style(style::search);
-        let bar = container(field).height(BAR_H).padding(Padding::from([0.0, SPACE_MD])).center_y(BAR_H);
+        let new_chat = toolbar_icon_tip(icon_handle("lucide/square-pen"), "New conversation (⌘N)", Some(Msg::NewChat));
+        let new_group = toolbar_icon_tip(icon_handle("lucide/users"), "New group (⌘⇧N)", Some(Msg::NewGroup));
+        let bar = container(row![field, new_chat, new_group].spacing(SPACE_XS).align_y(Alignment::Center))
+            .height(BAR_H)
+            .padding(Padding::from([0.0, SPACE_MD]))
+            .center_y(BAR_H);
 
         let query = self.search.trim().to_lowercase();
         let mut rows = column![];
@@ -66,11 +74,8 @@ impl App {
                 .people
                 .iter()
                 .filter(|person| {
-                    person.id != self.me
-                        && !person.blocked
-                        && (person.alias.is_some() || person.contact_name.is_some() || person.profile_name.is_some())
-                        && (person.name().to_lowercase().contains(&query)
-                            || person.own_name().to_lowercase().contains(&query))
+                    is_contact(person, self.me)
+                        && contact_matches(person, self.me, &self.search)
                         && !shown.iter().any(|chat| chat.recipient == Some(person.id))
                 })
                 .take(30)
@@ -82,13 +87,13 @@ impl App {
                 );
             }
             for person in people {
-                rows = rows.push(person_row(person));
+                rows = rows.push(person_row(person, self.me));
             }
         }
         if shown.is_empty() && query.is_empty() {
             rows = rows.push(
                 container(
-                    kit_text::caption("No conversations yet. Messages show here as they arrive; search for someone to write to them.")
+                    kit_text::caption("No conversations yet. Start a new conversation or group above.")
                         .style(kit_text::muted),
                 )
                 .padding(SPACE_LG),
@@ -140,20 +145,16 @@ impl App {
             .on_press(Msg::Open(chat.id))
             .padding(Padding::from([SPACE_MD, SPACE_LG]))
             .width(Length::Fill)
-            .style(style::list_row(self.open == Some(chat.id)))
+            .style(style::list_row(self.compose.is_none() && self.open == Some(chat.id)))
             .into()
     }
 }
 
-fn person_row(person: &Recipient) -> Element<'_, Msg> {
-    let name = person.name();
+fn person_row(person: &Recipient, me: Id) -> Element<'_, Msg> {
+    let name = display_name(person, me);
     let mut words = column![text(name.clone()).size(14)].spacing(SPACE_XS);
-    // Under an alias, their own name; else their number.
-    let own = person.own_name();
-    if own != name {
-        words = words.push(kit_text::caption(own).style(kit_text::muted));
-    } else if let Some(number) = person.number.as_deref().filter(|number| *number != name) {
-        words = words.push(kit_text::caption(number).style(kit_text::muted));
+    if let Some(sub) = subtitle(person, me) {
+        words = words.push(kit_text::caption(sub).style(kit_text::muted));
     }
     button(row![avatar(person.id, &name, AVATAR), words].spacing(SPACE_MD).align_y(Alignment::Center))
         .on_press(Msg::OpenPerson(person.id))

@@ -151,11 +151,13 @@ leaves when there is a connection, across restarts.
   as packs, link previews, voice notes recorded here, polls and pins as
   more than a line of text.
 - Sender keys for groups (a group message is one send per member today),
-  group changes as lines in the thread, creating or changing a group.
+  group changes as lines in the thread, editing or leaving an existing
+  group (creating new v2 groups landed on `signal-new-chat`, 2026-12-09).
 - Typing told to others; signed pre-keys rotated (Desktop does every two
   days; ours stay as registered).
-- Phone numbers and usernames looked up (a conversation starts from
-  someone the account already knows).
+- Live Signal smoke of phone-number (CDSI) and username lookups and v2
+  group creation (implemented and unit-tested on `signal-new-chat`,
+  2026-12-09).
 - Stories, payments, calls (RingRTC), key transparency.
 - A release: it is an overlay on novus only (see Packaging).
 - Where the keys rest: still the sqlite file in the clear, mode 0600.

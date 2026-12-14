@@ -2,6 +2,8 @@
 //! reads the store itself and asks the engine for everything else.
 
 pub mod bridge;
+mod compose;
+mod lightbox;
 mod list;
 mod style;
 mod thread;
@@ -23,15 +25,21 @@ use sola_kit::components::text as kit_text;
 use sola_kit::components::text_input::{self, MenuEdit, MenuEdited};
 use sola_kit::theme::default_theme;
 
-use crate::engine::{Command, Event};
+use crate::engine::{Command, Event, lookup};
 use crate::store::chats::{Bubble, Chat, Id, Recipient};
 use bridge::{store, tell};
+use compose::{Compose, LookupState};
+use lightbox::Lightbox;
 
 pub const APP_ID: &str = "sola-signal";
 /// Messages of a thread shown at first, and added by "Earlier messages".
 const PAGE: u32 = 200;
-/// How long "is typing" stays without news.
-const TYPING: Duration = Duration::from_secs(6);
+/// How long "is typing" stays after the last `STARTED` signal.
+/// Signal senders only re-send `STARTED` every 10 s and send `STOPPED` after a
+/// 3 s pause, so holding it for 30 s keeps it steady while someone composes.
+const TYPING: Duration = Duration::from_secs(30);
+/// How often typing expiry is checked while someone is typing.
+const TYPING_CHECK: Duration = Duration::from_secs(1);
 /// How often what changed is read again from the store.
 const SETTLE: Duration = Duration::from_millis(120);
 /// The name this device goes by on the phone's list of linked devices.
@@ -48,12 +56,25 @@ pub enum Msg {
     Engine(Event),
     /// Read again from the store what the engine said changed.
     Settle,
+    /// Expire stale typing indicators.
+    TypingTick,
     Escape,
 
     Search(String),
     Open(Id),
     /// Open the conversation with someone, making it if there is none.
     OpenPerson(Id),
+    NewChat,
+    NewGroup,
+    ComposeClose,
+    ComposeQuery(String),
+    ComposeSubmit,
+    ComposeLookup,
+    GroupName(String),
+    GroupFilter(String),
+    GroupFilterSubmit,
+    GroupToggleMember(Id),
+    GroupCreate,
     Draft(text_editor::Action),
     Send,
     /// Pick a message (or put it down): its actions show under it.
@@ -71,6 +92,12 @@ pub enum Msg {
     Picker(PickerMsg),
     Unattach(usize),
     Fetch(Id),
+    ViewImage { path: String, name: Option<String> },
+    CloseImage,
+    StepImage(isize),
+    CopyViewedImage,
+    ImageCopied(Result<(), String>),
+    SaveViewedImage,
     OpenFile(String),
     OpenLink(String),
     Earlier,
@@ -99,6 +126,25 @@ enum Wire {
     Offline,
 }
 
+enum Picker {
+    Attach(FilePicker),
+    Save { picker: FilePicker, source: PathBuf },
+}
+
+impl Picker {
+    fn inner(&self) -> &FilePicker {
+        match self {
+            Picker::Attach(picker) | Picker::Save { picker, .. } => picker,
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut FilePicker {
+        match self {
+            Picker::Attach(picker) | Picker::Save { picker, .. } => picker,
+        }
+    }
+}
+
 pub struct App {
     theme: Theme,
     float: sola_kit::FloatState,
@@ -121,12 +167,15 @@ pub struct App {
     picked: Option<Id>,
     /// The alias being written for whoever the open conversation is with.
     aliasing: Option<String>,
-    /// Who is typing, where, and when we last heard so.
-    typing: Option<(Id, String, Instant)>,
+    /// Who is typing, by conversation and sender.
+    typing: TypingState,
     stale_list: bool,
     stale_thread: bool,
-    picker: Option<FilePicker>,
+    picker: Option<Picker>,
     last_dir: Option<PathBuf>,
+    compose: Option<Compose>,
+    lightbox: Option<Lightbox>,
+    request_seq: u64,
 }
 
 fn editor_id() -> WidgetId {
@@ -167,11 +216,14 @@ impl App {
             files: Vec::new(),
             picked: None,
             aliasing: None,
-            typing: None,
+            typing: TypingState::default(),
             stale_list: false,
             stale_thread: false,
             picker: None,
             last_dir: None,
+            compose: None,
+            lightbox: None,
+            request_seq: 0,
         };
         app.take_account();
         // Pictures pasted and never sent.
@@ -200,10 +252,19 @@ impl App {
     }
 
     fn frame_title(&self) -> String {
-        match self.open_chat() {
-            Some(chat) => chat.title.clone(),
-            None => "Signal".into(),
+        match &self.compose {
+            Some(Compose::Chat { .. }) => "New Conversation".into(),
+            Some(Compose::Group { .. }) => "New Group".into(),
+            None => match self.open_chat() {
+                Some(chat) => chat.title.clone(),
+                None => "Signal".into(),
+            },
         }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.request_seq += 1;
+        self.request_seq
     }
 
     pub fn theme(&self) -> Theme {
@@ -221,8 +282,28 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        let settle = if self.stale_list || self.stale_thread || self.typing.is_some() {
+        let settle = if self.stale_list || self.stale_thread {
             iced::time::every(SETTLE).map(|_| Msg::Settle)
+        } else {
+            Subscription::none()
+        };
+        let typing = if !self.typing.is_empty() {
+            iced::time::every(TYPING_CHECK).map(|_| Msg::TypingTick)
+        } else {
+            Subscription::none()
+        };
+        let lightbox_keys = if self.lightbox.is_some() && self.picker.is_none() {
+            event::listen_with(|event, _status, _id| match event {
+                IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
+                    ..
+                }) => Some(Msg::StepImage(-1)),
+                IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+                    ..
+                }) => Some(Msg::StepImage(1)),
+                _ => None,
+            })
         } else {
             Subscription::none()
         };
@@ -230,6 +311,7 @@ impl App {
             bus_subscription().map(Msg::Bus),
             bridge::events().map(Msg::Engine),
             if self.picker.is_some() { FilePicker::keys().map(Msg::Picker) } else { Subscription::none() },
+            lightbox_keys,
             event::listen_with(|event, _status, _id| match event {
                 IcedEvent::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -240,6 +322,7 @@ impl App {
                 _ => None,
             }),
             settle,
+            typing,
         ])
     }
 
@@ -264,13 +347,25 @@ impl App {
                 if std::mem::take(&mut self.stale_thread) {
                     self.read_thread();
                 }
-                if self.typing.as_ref().is_some_and(|(_, _, at)| at.elapsed() > TYPING) {
-                    self.typing = None;
-                }
             }
+            Msg::TypingTick => self.typing.expire(Instant::now()),
             Msg::Escape => {
                 if self.picker.is_some() {
                     return Task::none();
+                }
+                if self.lightbox.take().is_some() {
+                    return if self.open.is_some() && self.compose.is_none() {
+                        iced::widget::operation::focus(editor_id())
+                    } else {
+                        Task::none()
+                    };
+                }
+                if self.compose.take().is_some() {
+                    return if self.open.is_some() {
+                        iced::widget::operation::focus(editor_id())
+                    } else {
+                        Task::none()
+                    };
                 }
                 if self.aliasing.take().is_some() {
                     return iced::widget::operation::focus(editor_id());
@@ -295,12 +390,149 @@ impl App {
                 });
                 match opened {
                     Ok(conversation) => {
+                        self.compose = None;
                         self.search.clear();
                         self.read_list();
                         return self.open_conversation(conversation);
                     }
                     Err(e) => tracing::warn!("opening a conversation: {e:#}"),
                 }
+            }
+            Msg::NewChat => {
+                if !matches!(self.linked, Linked::Yes) {
+                    return Task::none();
+                }
+                self.lightbox = None;
+                self.aliasing = None;
+                self.picked = None;
+                self.people = store().recipients().unwrap_or_default();
+                self.compose = Some(Compose::Chat { query: String::new(), lookup: LookupState::Idle });
+                return iced::widget::operation::focus(compose::new_chat_query_id());
+            }
+            Msg::NewGroup => {
+                if !matches!(self.linked, Linked::Yes) {
+                    return Task::none();
+                }
+                self.lightbox = None;
+                self.aliasing = None;
+                self.picked = None;
+                self.people = store().recipients().unwrap_or_default();
+                self.compose = Some(Compose::Group {
+                    name: String::new(),
+                    filter: String::new(),
+                    members: Vec::new(),
+                    lookup: LookupState::Idle,
+                    creating: None,
+                    error: None,
+                });
+                return iced::widget::operation::focus(compose::group_name_id());
+            }
+            Msg::ComposeClose => {
+                self.compose = None;
+                if self.open.is_some() {
+                    return iced::widget::operation::focus(editor_id());
+                }
+            }
+            Msg::ComposeQuery(text) => {
+                if let Some(Compose::Chat { query, lookup }) = &mut self.compose {
+                    *query = text;
+                    *lookup = LookupState::Idle;
+                }
+            }
+            Msg::ComposeSubmit => {
+                let Some(Compose::Chat { query, .. }) = &self.compose else { return Task::none() };
+                if lookup::parse_target(query).is_some() {
+                    return self.update(Msg::ComposeLookup);
+                }
+                let matches = compose::filtered_contacts(&self.people, self.me, query, true);
+                if matches.len() == 1 {
+                    return self.update(Msg::OpenPerson(matches[0].id));
+                }
+            }
+            Msg::ComposeLookup => {
+                let raw = match &self.compose {
+                    Some(Compose::Chat { query, lookup }) => {
+                        if matches!(lookup, LookupState::Searching { .. }) {
+                            return Task::none();
+                        }
+                        query.clone()
+                    }
+                    Some(Compose::Group { filter, lookup, creating: None, .. }) => {
+                        if matches!(lookup, LookupState::Searching { .. }) {
+                            return Task::none();
+                        }
+                        filter.clone()
+                    }
+                    _ => return Task::none(),
+                };
+                let Some(target) = lookup::parse_target(&raw) else { return Task::none() };
+                let label = target.label();
+                let request_id = self.next_request_id();
+                match &mut self.compose {
+                    Some(Compose::Chat { lookup, .. } | Compose::Group { lookup, .. }) => {
+                        *lookup = LookupState::Searching { request_id, query: label.clone() };
+                    }
+                    None => return Task::none(),
+                }
+                tell(Command::Lookup { request_id, query: label });
+            }
+            Msg::GroupName(text) => {
+                if let Some(Compose::Group { name, error, creating: None, .. }) = &mut self.compose {
+                    *name = text;
+                    *error = None;
+                }
+            }
+            Msg::GroupFilter(text) => {
+                if let Some(Compose::Group { filter, lookup, creating: None, .. }) = &mut self.compose {
+                    *filter = text;
+                    *lookup = LookupState::Idle;
+                }
+            }
+            Msg::GroupFilterSubmit => {
+                let Some(Compose::Group { filter, creating: None, .. }) = &self.compose else {
+                    return Task::none();
+                };
+                if lookup::parse_target(filter).is_some() {
+                    return self.update(Msg::ComposeLookup);
+                }
+                let matches = compose::filtered_contacts(&self.people, self.me, filter, false);
+                if matches.len() == 1 {
+                    let id = matches[0].id;
+                    if let Some(Compose::Group { filter, members, error, .. }) = &mut self.compose {
+                        if !members.contains(&id) {
+                            members.push(id);
+                        }
+                        filter.clear();
+                        *error = None;
+                    }
+                }
+            }
+            Msg::GroupToggleMember(id) => {
+                if let Some(Compose::Group { members, error, creating: None, .. }) = &mut self.compose {
+                    if let Some(index) = members.iter().position(|member| *member == id) {
+                        members.remove(index);
+                    } else if id != self.me {
+                        members.push(id);
+                    }
+                    *error = None;
+                }
+            }
+            Msg::GroupCreate => {
+                let ready = match &self.compose {
+                    Some(Compose::Group { name, members, creating: None, .. })
+                        if !name.trim().is_empty() && !members.is_empty() =>
+                    {
+                        Some((name.trim().to_owned(), members.clone()))
+                    }
+                    _ => None,
+                };
+                let Some((title, members)) = ready else { return Task::none() };
+                let request_id = self.next_request_id();
+                if let Some(Compose::Group { creating, error, .. }) = &mut self.compose {
+                    *creating = Some(request_id);
+                    *error = None;
+                }
+                tell(Command::CreateGroup { request_id, title, members });
             }
             Msg::Draft(action) => self.draft.perform(action),
             Msg::Send => self.send(),
@@ -355,7 +587,7 @@ impl App {
                 if let Some(dir) = self.last_dir.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from)) {
                     picker = picker.start_dir(dir);
                 }
-                self.picker = Some(picker);
+                self.picker = Some(Picker::Attach(picker));
             }
             Msg::Picker(msg) => return self.on_picker(msg),
             Msg::Unattach(index) => {
@@ -364,6 +596,56 @@ impl App {
                 }
             }
             Msg::Fetch(attachment) => tell(Command::Fetch { attachment }),
+            Msg::ViewImage { path, name } => {
+                self.picked = None;
+                self.lightbox = Some(Lightbox::open(path, name));
+            }
+            Msg::CloseImage => {
+                self.lightbox = None;
+                if self.open.is_some() && self.compose.is_none() {
+                    return iced::widget::operation::focus(editor_id());
+                }
+            }
+            Msg::StepImage(delta) => {
+                if let Some(current) = &self.lightbox {
+                    let images = lightbox::thread_images(&self.thread);
+                    if let Some((path, name)) = lightbox::step(&images, &current.path, delta) {
+                        self.lightbox = Some(Lightbox::open(path, name));
+                    }
+                }
+            }
+            Msg::CopyViewedImage => {
+                if let Some(lightbox) = &self.lightbox {
+                    let path = PathBuf::from(&lightbox.path);
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                sola_kit::clipboard::write_image_path(&path).map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        Msg::ImageCopied,
+                    );
+                }
+            }
+            Msg::ImageCopied(result) => match result {
+                Ok(()) => {
+                    if let Some(lightbox) = &mut self.lightbox {
+                        lightbox.copied = true;
+                    }
+                }
+                Err(e) => tracing::warn!("copying image to clipboard: {e}"),
+            },
+            Msg::SaveViewedImage => {
+                if let Some(lightbox) = &self.lightbox {
+                    let mut picker = FilePicker::save().title("Save image").suggested_name(lightbox.suggested_name());
+                    if let Some(dir) = self.last_dir.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from)) {
+                        picker = picker.start_dir(dir);
+                    }
+                    self.picker = Some(Picker::Save { picker, source: PathBuf::from(&lightbox.path) });
+                }
+            }
             Msg::OpenFile(path) => sola_kit::opener::open(&path),
             Msg::OpenLink(url) => sola_kit::opener::open(&url),
             Msg::Earlier => {
@@ -403,7 +685,7 @@ impl App {
             Msg::Pasted(Offer::Text(text)) => return self.menu_edit(MenuEdit::Paste(text)),
             Msg::Pasted(Offer::Image { bytes, filename, .. }) => {
                 // A picture goes with a new message, not into an edit of one.
-                if self.open.is_some() && self.editing.is_none() {
+                if self.lightbox.is_none() && self.compose.is_none() && self.open.is_some() && self.editing.is_none() {
                     match keep_pasted(&bytes, &filename) {
                         Ok(path) => self.files.push(path),
                         Err(e) => tracing::error!("keeping a pasted picture: {e:#}"),
@@ -436,19 +718,26 @@ impl App {
                 self.keep_draft();
                 iced::exit()
             }
-            "cut" => self.menu_edit(MenuEdit::Cut),
+            "cut" if self.lightbox.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::Cut),
+            "copy" if self.lightbox.is_some() && self.picker.is_none() => self.update(Msg::CopyViewedImage),
             "copy" => self.menu_edit(MenuEdit::Copy),
-            "paste" => paste(),
-            "select_all" => self.menu_edit(MenuEdit::SelectAll),
-            "find" => iced::widget::operation::focus(search_id()),
-            "attach" if self.open.is_some() => self.update(Msg::Attach),
-            "alias" => self.update(Msg::Alias),
+            "paste" if self.lightbox.is_none() || self.picker.is_some() => paste(),
+            "select_all" if self.lightbox.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::SelectAll),
+            "find" if self.lightbox.is_none() => iced::widget::operation::focus(search_id()),
+            "new_chat" => self.update(Msg::NewChat),
+            "new_group" => self.update(Msg::NewGroup),
+            "attach" if self.open.is_some() && self.compose.is_none() && self.lightbox.is_none() => self.update(Msg::Attach),
+            "alias" if self.compose.is_none() && self.lightbox.is_none() => self.update(Msg::Alias),
             "connect" => {
                 tell(Command::Connect);
                 Task::none()
             }
-            _ => match (action.strip_prefix("timer:").and_then(|s| s.parse().ok()), self.open) {
-                (Some(seconds), Some(conversation)) => {
+            _ => match (
+                action.strip_prefix("timer:").and_then(|s| s.parse().ok()),
+                self.open,
+                self.compose.is_none() && self.lightbox.is_none(),
+            ) {
+                (Some(seconds), Some(conversation), true) => {
                     tell(Command::SetTimer { conversation, seconds });
                     Task::none()
                 }
@@ -465,6 +754,9 @@ impl App {
 
     fn on_menu_edited(&mut self, edit: MenuEdit, done: Option<MenuEdited>) -> Task<Msg> {
         let Some(done) = done else {
+            if self.lightbox.is_some() || self.compose.is_some() || self.open.is_none() {
+                return Task::none();
+            }
             return match edit {
                 MenuEdit::Paste(text) => {
                     self.draft.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))));
@@ -489,9 +781,30 @@ impl App {
             };
         };
         if let Some(value) = done.value {
-            match self.aliasing.as_mut() {
-                Some(alias) if done.id == Some(alias_id()) => *alias = value,
-                _ => self.search = value,
+            if done.id == Some(alias_id()) {
+                if let Some(alias) = self.aliasing.as_mut() {
+                    *alias = value;
+                }
+            } else if done.id == Some(compose::new_chat_query_id()) {
+                if let Some(Compose::Chat { query, lookup }) = &mut self.compose {
+                    *query = value;
+                    *lookup = LookupState::Idle;
+                }
+            } else if done.id == Some(compose::group_name_id()) {
+                if let Some(Compose::Group { name, error, creating: None, .. }) = &mut self.compose {
+                    *name = value;
+                    *error = None;
+                }
+            } else if done.id == Some(compose::group_filter_id()) {
+                if let Some(Compose::Group { filter, lookup, creating: None, .. }) = &mut self.compose {
+                    *filter = value;
+                    *lookup = LookupState::Idle;
+                }
+            } else {
+                self.search = value;
+                if !self.search.is_empty() && self.people.is_empty() {
+                    self.people = store().recipients().unwrap_or_default();
+                }
             }
         }
         match done.copied {
@@ -505,6 +818,9 @@ impl App {
             Event::Unlinked => {
                 self.linked = Linked::No { code: None, failed: None };
                 self.open = None;
+                self.compose = None;
+                self.lightbox = None;
+                self.typing.clear();
                 tell(Command::Link { device_name: DEVICE_NAME.into() });
             }
             Event::LinkCode(url) => self.linked = Linked::No { code: code(&url), failed: None },
@@ -526,18 +842,69 @@ impl App {
             Event::People => {
                 self.stale_list = true;
                 self.stale_thread = true;
-                self.people.clear();
-            }
-            Event::Arrived { conversation, title, text } => {
-                if self.typing.as_ref().is_some_and(|(typing, ..)| *typing == conversation) {
-                    self.typing = None;
+                if self.compose.is_some() || !self.search.is_empty() {
+                    self.people = store().recipients().unwrap_or_default();
+                } else {
+                    self.people.clear();
                 }
-                if !(self.focused && self.open == Some(conversation)) {
+            }
+            Event::Arrived { conversation, sender, title, text, muted } => {
+                self.typing.on_arrived(conversation, sender);
+                if !muted && !(self.focused && self.open == Some(conversation)) {
                     notify(conversation, &title, &text);
                 }
             }
-            Event::Typing { conversation, who, started } => {
-                self.typing = started.then(|| (conversation, who, Instant::now()));
+            Event::Typing { conversation, sender, who, started } => {
+                self.typing.on_typing(conversation, sender, who, started, Instant::now());
+            }
+            Event::LookedUp { request_id, query, result } => {
+                self.people = store().recipients().unwrap_or_default();
+                match &mut self.compose {
+                    Some(Compose::Chat { lookup, .. }) => {
+                        if matches!(lookup, LookupState::Searching { request_id: active, .. } if *active == request_id) {
+                            match result {
+                                Ok(Some(id)) => return self.update(Msg::OpenPerson(id)),
+                                Ok(None) => *lookup = LookupState::NotFound(query),
+                                Err(why) => *lookup = LookupState::Failed(why),
+                            }
+                        }
+                    }
+                    Some(Compose::Group { filter, members, lookup, error, .. }) => {
+                        if matches!(lookup, LookupState::Searching { request_id: active, .. } if *active == request_id) {
+                            match result {
+                                Ok(Some(id)) if id == self.me => {
+                                    *lookup = LookupState::Failed("You are added to the group automatically.".into());
+                                }
+                                Ok(Some(id)) => {
+                                    if !members.contains(&id) {
+                                        members.push(id);
+                                    }
+                                    filter.clear();
+                                    *lookup = LookupState::Idle;
+                                    *error = None;
+                                }
+                                Ok(None) => *lookup = LookupState::NotFound(query),
+                                Err(why) => *lookup = LookupState::Failed(why),
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Event::GroupCreated { request_id, conversation } => {
+                self.read_list();
+                if matches!(&self.compose, Some(Compose::Group { creating: Some(active), .. }) if *active == request_id) {
+                    self.compose = None;
+                    return self.open_conversation(conversation);
+                }
+            }
+            Event::GroupCreateFailed { request_id, why } => {
+                if let Some(Compose::Group { creating, error, .. }) = &mut self.compose
+                    && *creating == Some(request_id)
+                {
+                    *creating = None;
+                    *error = Some(why);
+                }
             }
         }
         Task::none()
@@ -578,6 +945,8 @@ impl App {
     }
 
     fn open_conversation(&mut self, conversation: Id) -> Task<Msg> {
+        self.compose = None;
+        self.lightbox = None;
         if self.open == Some(conversation) {
             return iced::widget::operation::focus(editor_id());
         }
@@ -622,30 +991,62 @@ impl App {
     }
 
     fn on_picker(&mut self, msg: PickerMsg) -> Task<Msg> {
-        let Some(picker) = self.picker.as_mut() else { return Task::none() };
-        let outcome = picker.update(msg);
-        let follow = picker.scroll_task().map(Msg::Picker);
-        let picked = match outcome {
-            Some(Outcome::Cancelled) => Vec::new(),
-            Some(Outcome::Picked(path)) => vec![path],
-            Some(Outcome::PickedMany(paths)) => paths,
-            None => return follow,
-        };
-        if let Some(dir) = picked.first().and_then(|path| path.parent()) {
-            self.last_dir = Some(dir.to_path_buf());
+        let Some(active) = self.picker.as_mut() else { return Task::none() };
+        let outcome = active.inner_mut().update(msg);
+        let follow = active.inner_mut().scroll_task().map(Msg::Picker);
+        let Some(outcome) = outcome else { return follow };
+        let Some(active) = self.picker.take() else { return Task::none() };
+        match (active, outcome) {
+            (Picker::Attach(_), Outcome::Cancelled) => iced::widget::operation::focus(editor_id()),
+            (Picker::Attach(_), Outcome::Picked(path)) => {
+                if let Some(dir) = path.parent() {
+                    self.last_dir = Some(dir.to_path_buf());
+                }
+                self.files.push(path);
+                iced::widget::operation::focus(editor_id())
+            }
+            (Picker::Attach(_), Outcome::PickedMany(paths)) => {
+                if let Some(dir) = paths.first().and_then(|path| path.parent()) {
+                    self.last_dir = Some(dir.to_path_buf());
+                }
+                self.files.extend(paths);
+                iced::widget::operation::focus(editor_id())
+            }
+            (Picker::Save { source, .. }, Outcome::Picked(dest)) => {
+                if let Some(dir) = dest.parent() {
+                    self.last_dir = Some(dir.to_path_buf());
+                }
+                match std::fs::copy(&source, &dest) {
+                    Ok(_) => {
+                        if let Some(lightbox) = &mut self.lightbox {
+                            lightbox.saved = true;
+                        }
+                    }
+                    Err(e) => tracing::warn!("saving image to {}: {e}", dest.display()),
+                }
+                Task::none()
+            }
+            (Picker::Save { .. }, _) => Task::none(),
         }
-        self.files.extend(picked);
-        self.picker = None;
-        iced::widget::operation::focus(editor_id())
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
         let content: Element<'_, Msg> = match &self.linked {
             Linked::No { code, failed } => self.view_link(code.as_ref(), failed.as_deref()),
-            Linked::Yes => row![self.view_list(), list::v_hairline(), self.view_thread()].height(Length::Fill).into(),
+            Linked::Yes => {
+                let right = match &self.compose {
+                    Some(compose) => self.view_compose(compose),
+                    None => self.view_thread(),
+                };
+                row![self.view_list(), list::v_hairline(), right].height(Length::Fill).into()
+            }
         };
         let body: Element<'_, Msg> =
             container(content).width(Length::Fill).height(Length::Fill).style(style::canvas).into();
+        let body: Element<'_, Msg> = match &self.lightbox {
+            Some(lightbox) => iced::widget::stack![body, self.view_lightbox(lightbox)].into(),
+            None => body,
+        };
         let framed = sola_kit::window_frame(
             self.float.chrome_any(),
             self.frame_title(),
@@ -655,7 +1056,7 @@ impl App {
             body,
         );
         match &self.picker {
-            Some(picker) => iced::widget::stack![framed, picker.overlay().map(Msg::Picker)].into(),
+            Some(picker) => iced::widget::stack![framed, picker.inner().overlay().map(Msg::Picker)].into(),
             None => framed,
         }
     }
@@ -776,4 +1177,104 @@ fn keep_pasted(bytes: &[u8], filename: &str) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("image.{extension}"));
     std::fs::write(&path, bytes)?;
     Ok(path)
+}
+
+/// Active typing indicators across conversations.
+///
+/// Signal clients send `STOPPED` after a brief pause (3 s on Android/iOS) even
+/// while the sender is still composing, and only refresh `STARTED` every 10 s.
+/// Ignoring `STOPPED` and holding the indicator until a message arrives or
+/// `TYPING` elapses keeps it steady instead of blinking on and off mid-message.
+#[derive(Default)]
+struct TypingState {
+    entries: Vec<(Id, Id, String, Instant)>,
+}
+
+impl TypingState {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn on_typing(&mut self, conversation: Id, sender: Id, who: String, started: bool, now: Instant) {
+        if !started {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|(c, s, ..)| *c == conversation && *s == sender) {
+            entry.2 = who;
+            entry.3 = now;
+        } else {
+            self.entries.push((conversation, sender, who, now));
+        }
+    }
+
+    fn on_arrived(&mut self, conversation: Id, sender: Id) {
+        self.entries.retain(|(c, s, ..)| !(*c == conversation && *s == sender));
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.entries.retain(|(_, _, _, at)| now.saturating_duration_since(*at) < TYPING);
+    }
+
+    fn label(&self, conversation: Id) -> Option<String> {
+        let names: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|(c, ..)| *c == conversation)
+            .map(|(_, _, name, _)| name.as_str())
+            .collect();
+        match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("{one} is typing…")),
+            [a, b] => Some(format!("{a} and {b} are typing…")),
+            [a, b, rest @ ..] => {
+                let more = rest.len();
+                let noun = if more == 1 { "other" } else { "others" };
+                Some(format!("{a}, {b}, and {more} {noun} are typing…"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_stays_steady_through_pauses_and_clears_on_arrival_or_expiry() {
+        let t0 = Instant::now();
+        let mut typing = TypingState::default();
+
+        typing.on_typing(1, 10, "Ada".into(), true, t0);
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+        assert_eq!(typing.label(2), None);
+
+        // Signal sends STOPPED after a 3-second pause; keep showing it.
+        typing.on_typing(1, 10, "Ada".into(), false, t0 + Duration::from_secs(3));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+
+        // Still shown past the old 6 s timeout and across Signal's 10 s refresh.
+        typing.expire(t0 + Duration::from_secs(9));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+        typing.on_typing(1, 10, "Ada".into(), true, t0 + Duration::from_secs(10));
+        typing.expire(t0 + Duration::from_secs(35));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada is typing…"));
+
+        // A second person in a group joins; arriving message clears only the sender.
+        typing.on_typing(1, 11, "Grace".into(), true, t0 + Duration::from_secs(12));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada and Grace are typing…"));
+        typing.on_typing(1, 12, "Linus".into(), true, t0 + Duration::from_secs(13));
+        assert_eq!(typing.label(1).as_deref(), Some("Ada, Grace, and 1 other are typing…"));
+
+        typing.on_arrived(1, 10);
+        assert_eq!(typing.label(1).as_deref(), Some("Grace and Linus are typing…"));
+
+        // Quietly expires after TYPING without further STARTED signals.
+        typing.expire(t0 + Duration::from_secs(43));
+        assert!(typing.is_empty());
+        assert_eq!(typing.label(1), None);
+    }
 }
