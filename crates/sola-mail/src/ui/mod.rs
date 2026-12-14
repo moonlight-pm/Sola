@@ -1538,7 +1538,7 @@ impl App {
             return;
         }
         self.published_unread = Some(n);
-        if let Ok(mut bus) = sola_kit::app::bus().lock() {
+        if let Some(Ok(mut bus)) = sola_kit::app::try_bus().map(|b| b.lock()) {
             let _ = bus.emit(Topic::MailStatus(sola_bus::topics::MailStatus {
                 inbox_unread: n,
             }));
@@ -1547,7 +1547,7 @@ impl App {
 
     fn retract_mail_status(&mut self) {
         self.published_unread = None;
-        if let Ok(mut bus) = sola_kit::app::bus().lock() {
+        if let Some(Ok(mut bus)) = sola_kit::app::try_bus().map(|b| b.lock()) {
             let _ = bus.retract(Topic::MailStatus(sola_bus::topics::MailStatus {
                 inbox_unread: 0,
             }));
@@ -1624,22 +1624,23 @@ impl App {
 
         // Accounts still connecting (or failed) float over the panes'
         // bottom-right corner rather than taking a band under them (the
-        // toast floats over the foot of the list: `view_list`).
-        let content: Element<'_, Msg> = if self.setup == Setup::Ready && self.show_link_card() {
-            iced::widget::stack![
-                content,
+        // toast floats over the foot of the list: `view_list`). Keep the
+        // `Stack` unconditional so showing or hiding the card never changes
+        // the widget tree shape and resets inner scroll/editor state.
+        let mut layered = iced::widget::stack![content]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if self.setup == Setup::Ready && self.show_link_card() {
+            layered = layered.push(
                 container(opaque(self.view_link_card()))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(iced::Alignment::End)
                     .align_y(iced::Alignment::End)
                     .padding(Padding::from([SPACE_MD, SPACE_LG])),
-            ]
-            .into()
-        } else {
-            content
-        };
-        let body: Element<'_, Msg> = container(content)
+            );
+        }
+        let body: Element<'_, Msg> = container(layered)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::canvas)
@@ -1653,12 +1654,13 @@ impl App {
             Msg::TitleResize,
             body,
         );
-        match &self.picker {
-            Some((_, picker)) => {
-                iced::widget::stack![framed, picker.overlay().map(Msg::Picker)].into()
-            }
-            None => framed,
+        let mut root = iced::widget::stack![framed]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if let Some((_, picker)) = &self.picker {
+            root = root.push(picker.overlay().map(Msg::Picker));
         }
+        root.into()
     }
 }
 
@@ -1720,12 +1722,228 @@ fn worker_label(ev: &MailEvent) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::mailbox_title;
+    use iced::advanced::widget::tree::{State, Tag, Tree};
+    use iced::widget::{Space, container, stack};
+    use iced::{Element, Length};
+
+    use super::*;
+
+    fn test_app(rows: usize) -> App {
+        let rows: Vec<MessageSummary> = (1..=rows as u32)
+            .rev()
+            .map(|uid| MessageSummary {
+                id: MailId::new("a@example.com", "INBOX", uid),
+                from: format!("Sender {uid} <s{uid}@example.com>"),
+                to: vec!["a@example.com".into()],
+                subject: format!("Unread message {uid}"),
+                date: uid as i64 * 60,
+                seen: false,
+                flagged: false,
+                forwarded_for: None,
+                has_attachment: false,
+            })
+            .collect();
+        let total = rows.len() as u32;
+        let selected = rows.last().map(|m| m.id.clone());
+        App {
+            theme: default_theme(),
+            float: sola_kit::FloatState::new(APP_ID),
+            window_id: None,
+            window_w: 1200.0,
+            window_focused: true,
+            config: MailConfig::default(),
+            setup: Setup::Ready,
+            links: vec![AccountLink {
+                id: "a@example.com".into(),
+                email: "a@example.com".into(),
+                state: LinkState::Ready,
+            }],
+            folders: empty_mailboxes(),
+            smart: Vec::new(),
+            list: ListState::new(FolderRef::inbox(), rows, total),
+            search_input: String::new(),
+            mailbox_menu: false,
+            selected,
+            reader: Reader::Empty,
+            compose: None,
+            moves: Moves::default(),
+            flags: PendingFlags::default(),
+            toast: None,
+            toast_gen: 0,
+            confirm: None,
+            picker: None,
+            last_picker_dir: None,
+            contacts: Contacts::default(),
+            published_unread: Some(0),
+            select_gen: 0,
+        }
+    }
+
+    fn scrollable_tag() -> Tag {
+        let el: Element<'static, Msg> =
+            sola_kit::components::scroll::scrollable(Space::new()).into();
+        Tree::new(&el).tag
+    }
+
+    fn collect_state_ptrs(tree: &Tree, tag: Tag, out: &mut Vec<usize>) {
+        if tree.tag == tag
+            && let State::Some(boxed) = &tree.state
+        {
+            out.push(std::ptr::from_ref(boxed.as_ref()) as *const () as usize);
+        }
+        for child in &tree.children {
+            collect_state_ptrs(child, tag, out);
+        }
+    }
+
+    fn scroll_ptrs(tree: &Tree) -> Vec<usize> {
+        let mut ptrs = Vec::new();
+        collect_state_ptrs(tree, scrollable_tag(), &mut ptrs);
+        ptrs
+    }
+
+    fn single_scroll_ptr(tree: &Tree) -> usize {
+        let ptrs = scroll_ptrs(tree);
+        assert_eq!(ptrs.len(), 1, "expected exactly one Scrollable");
+        ptrs[0]
+    }
 
     #[test]
     fn title_names_the_mailbox_and_its_unread() {
         assert_eq!(mailbox_title("Inbox", 12), "Inbox · 12 unread");
         assert_eq!(mailbox_title("Sent", 0), "Sent");
         assert_eq!(mailbox_title("Inbox", 1234), "Inbox · 1,234 unread");
+    }
+
+    #[test]
+    fn conditional_stack_wrapper_would_recreate_scrollable_state() {
+        // Sanity check that our state-pointer check catches the old bug:
+        // wrapping a Scrollable in a Stack only when an overlay shows changes
+        // the child tag and discards the Scrollable's internal state.
+        let bare: Element<'static, Msg> = container(
+            sola_kit::components::scroll::scrollable(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .into();
+        let mut tree = Tree::new(&bare);
+        let before = single_scroll_ptr(&tree);
+
+        let wrapped: Element<'static, Msg> = container(stack![
+            sola_kit::components::scroll::scrollable(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill),
+            Space::new(),
+        ])
+        .into();
+        tree.diff(&wrapped);
+        let after = single_scroll_ptr(&tree);
+        assert_ne!(before, after, "conditional stack must recreate Scrollable");
+    }
+
+    #[test]
+    fn delete_toast_and_overlays_preserve_list_scroll_state() {
+        for window_w in [800.0, 1200.0] {
+            let mut app = test_app(120);
+            app.window_w = window_w;
+            let mut tree = Tree::new(&app.view());
+            let initial_ptrs = scroll_ptrs(&tree);
+            assert!(
+                !initial_ptrs.is_empty(),
+                "view must contain the list Scrollable"
+            );
+            // In narrow mode (no sidebar, empty reader) the list Scrollable
+            // is the only Scrollable in the tree.
+            if window_w < MAILBOXES_FROM {
+                assert_eq!(initial_ptrs.len(), 1);
+            }
+
+            let assert_kept = |tree: &Tree, step: &str| {
+                let now = scroll_ptrs(tree);
+                for ptr in &initial_ptrs {
+                    assert!(
+                        now.contains(ptr),
+                        "Scrollable state lost on {step} (window_w={window_w})"
+                    );
+                }
+            };
+
+            // Delete a message near the bottom while a letter is open: row
+            // leaves, previous row selected, reader switches to Loading, and
+            // the "Moved to Trash" undo toast floats over the list's foot.
+            let doomed = app.list.rows[118].id.clone();
+            app.selected = Some(doomed.clone());
+            app.reader = Reader::Open(Box::new(Letter::new(crate::protocol::MessageBody {
+                id: doomed.clone(),
+                from: "Sender <s@example.com>".into(),
+                reply_to: Vec::new(),
+                to: vec!["a@example.com".into()],
+                cc: Vec::new(),
+                subject: "Unread message".into(),
+                date: 1000,
+                text: "hello".into(),
+                message_id: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                attachments: Vec::new(),
+                blocks: Vec::new(),
+                images: Vec::new(),
+                remote_images: Vec::new(),
+            })));
+            tree.diff(&app.view());
+            assert_kept(&tree, "opening a letter");
+
+            app.list.rows.retain(|m| m.id != doomed);
+            let next_id = app.list.rows[117].id.clone();
+            app.selected = Some(next_id.clone());
+            app.reader = Reader::Loading;
+            app.toast = Some(Toast {
+                text: "Moved to Trash".into(),
+                undo: true,
+            });
+            tree.diff(&app.view());
+            assert_kept(&tree, "showing delete toast");
+
+            // IDLE refresh runs and settles while the toast is up.
+            app.list.load = Load::Refreshing;
+            tree.diff(&app.view());
+            assert_kept(&tree, "starting background refresh");
+            app.list.load = Load::Idle;
+            app.list.rows[117].seen = true;
+            tree.diff(&app.view());
+            assert_kept(&tree, "finishing background refresh");
+
+            // Toast expires 5 s later: notice disappears, scroll must still stay.
+            app.clear_toast();
+            tree.diff(&app.view());
+            assert_kept(&tree, "hiding delete toast");
+
+            // Erase confirmation card appears and is cancelled.
+            app.confirm = Some("Trash".into());
+            tree.diff(&app.view());
+            assert_kept(&tree, "showing erase confirm");
+            app.confirm = None;
+            tree.diff(&app.view());
+            assert_kept(&tree, "hiding erase confirm");
+
+            // Account reconnect card appears and disappears.
+            app.links[0].state = LinkState::Connecting;
+            tree.diff(&app.view());
+            assert_kept(&tree, "showing link card");
+            app.links[0].state = LinkState::Ready;
+            tree.diff(&app.view());
+            assert_kept(&tree, "hiding link card");
+
+            // File picker opens and closes.
+            app.picker = Some((
+                PickerKind::Attach,
+                FilePicker::open().start_dir(PathBuf::from("/tmp")),
+            ));
+            tree.diff(&app.view());
+            assert_kept(&tree, "opening file picker");
+            app.picker = None;
+            tree.diff(&app.view());
+            assert_kept(&tree, "closing file picker");
+        }
     }
 }
