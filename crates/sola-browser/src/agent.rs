@@ -202,9 +202,23 @@ struct ReadyInfo {
     url: String,
 }
 
+/// A call waiting on the engine's reply.
+struct PendingCall {
+    inc: Incoming,
+    tab: u64,
+    sent: Instant,
+}
+
+/// How long a call waits on the engine before it is answered with an
+/// error: past every caller's own timeout (`calls::PAGE_TIMEOUT_MS`,
+/// `calls::SNAPSHOT_TIMEOUT_MS`), so the caller has gone by then. A
+/// renderer that never answers (a frozen or discarded page) must not keep
+/// a call pending, and the chrome polling, for the rest of the run.
+const ENGINE_REPLY_TTL: Duration = Duration::from_secs(20);
+
 pub struct AgentState {
     next_id: u64,
-    pending: HashMap<u64, Incoming>,
+    pending: HashMap<u64, PendingCall>,
     wait_snaps: HashMap<u64, TabId>,
     snaps: HashMap<TabId, LastSnap>,
     ready: HashMap<TabId, ReadyInfo>,
@@ -229,9 +243,27 @@ impl Default for AgentState {
 }
 
 impl AgentState {
+    /// A call is waiting (on the engine, or a `wait` on its page): the
+    /// chrome polls while so (`App::subscription`).
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty() || !self.waits.is_empty()
     }
+
+    /// Take the calls that have waited on the engine `ENGINE_REPLY_TTL`.
+    fn take_stale(&mut self, now: Instant) -> Vec<PendingCall> {
+        stale(self.pending.iter().map(|(id, p)| (*id, p.sent)), now)
+            .into_iter()
+            .filter_map(|id| self.pending.remove(&id))
+            .collect()
+    }
+}
+
+/// The ids among `sent` (id, when sent) that have waited
+/// `ENGINE_REPLY_TTL` by `now`.
+fn stale(sent: impl Iterator<Item = (u64, Instant)>, now: Instant) -> Vec<u64> {
+    sent.filter(|(_, at)| now.saturating_duration_since(*at) >= ENGINE_REPLY_TTL)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 fn param_str(params: &serde_json::Value, key: &str) -> Option<String> {
@@ -290,7 +322,7 @@ fn wait_timeout_err(w: &PendingWait, snap: Option<&LastSnap>) -> String {
 }
 
 impl<E: Engine> App<E> {
-    pub fn on_call(&mut self, inc: Incoming) -> Task<Msg> {
+    pub fn on_call(&mut self, inc: Incoming) {
         match inc.method.as_str() {
             "wait" => self.cli_wait(inc),
             sola_kit::sola_open::OPEN_METHOD => {
@@ -305,7 +337,6 @@ impl<E: Engine> App<E> {
                     }
                     None => inc.reply.err("open needs a target"),
                 }
-                Task::none()
             }
             other => {
                 match self.dispatch_call(other, &inc.params) {
@@ -313,16 +344,22 @@ impl<E: Engine> App<E> {
                     CallOut::Reply(Err(e)) => inc.reply.err(e),
                     CallOut::Engine(req) => {
                         self.agent.next_id = self.agent.next_id.saturating_add(1);
-                        self.agent.pending.insert(req.id, inc);
+                        self.agent.pending.insert(
+                            req.id,
+                            PendingCall {
+                                inc,
+                                tab: req.tab,
+                                sent: Instant::now(),
+                            },
+                        );
                         let _ = self.cmd_tx.send(Cmd::Agent(req));
                     }
                 }
-                self.wake_if_pending()
             }
         }
     }
 
-    pub fn drain_agent(&mut self) -> Task<Msg> {
+    pub fn drain_agent(&mut self) {
         let replies: Vec<AgentReply> = self
             .engine
             .agent_handle()
@@ -361,24 +398,19 @@ impl<E: Engine> App<E> {
                     }
                 }
             }
-            if let Some(inc) = self.agent.pending.remove(&r.id) {
-                self.finish_engine_reply(inc, r);
+            if let Some(p) = self.agent.pending.remove(&r.id) {
+                self.finish_engine_reply(p.inc, r);
             }
         }
-        self.poll_waits();
-        self.wake_if_pending()
-    }
-
-    fn wake_if_pending(&self) -> Task<Msg> {
-        if !self.agent.has_pending() {
-            return Task::none();
+        for p in self.agent.take_stale(Instant::now()) {
+            tracing::warn!(
+                method = %p.inc.method,
+                tab = p.tab,
+                "agent: the engine never answered; the call is dropped"
+            );
+            p.inc.reply.err("the page did not answer");
         }
-        Task::perform(
-            async {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-            },
-            |_| Msg::Tick,
-        )
+        self.poll_waits();
     }
 
     fn store_snap(&mut self, tab: TabId, r: &AgentReply) {
@@ -925,12 +957,12 @@ impl<E: Engine> App<E> {
         }
     }
 
-    fn cli_wait(&mut self, inc: Incoming) -> Task<Msg> {
+    fn cli_wait(&mut self, inc: Incoming) {
         let tab = match self.resolve_tab(param_str(&inc.params, "tab").as_deref()) {
             Ok(t) => t,
             Err(e) => {
                 inc.reply.err(e);
-                return Task::none();
+                return;
             }
         };
         let secs = param_i64(&inc.params, "timeout")
@@ -951,7 +983,6 @@ impl<E: Engine> App<E> {
             pending_nav,
         });
         self.poll_waits();
-        self.wake_if_pending()
     }
 
     fn poll_waits(&mut self) {
@@ -1313,5 +1344,15 @@ mod tests {
             Some(&pending),
             true
         ));
+    }
+
+    #[test]
+    fn a_call_the_engine_never_answers_goes_stale() {
+        let now = Instant::now();
+        let ago = |secs| now.checked_sub(Duration::from_secs(secs)).unwrap();
+        let sent = [(1, ago(21)), (2, ago(5)), (3, ago(20))];
+        let mut out = stale(sent.into_iter(), now);
+        out.sort();
+        assert_eq!(out, vec![1, 3]);
     }
 }

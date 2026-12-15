@@ -1203,7 +1203,7 @@ impl<E: Engine> App<E> {
             Msg::ReopenClosedTab => {
                 self.reopen_closed_tab();
             }
-            Msg::Call(inc) => return self.on_call(inc),
+            Msg::Call(inc) => self.on_call(inc),
             Msg::Tick => {
                 crate::chrome_wake::take_queued();
                 if self
@@ -1356,8 +1356,8 @@ impl<E: Engine> App<E> {
                 // Drain any page-selection / in-page copy the engine extracted.
                 // The engine's own clipboard can't reach Wayland; iced's can.
                 let clip = self.take_page_clipboard();
-                let agent = self.drain_agent();
-                return Task::batch([clip, vault, vault_pages, js_dlg, http_auth, agent, launched]);
+                self.drain_agent();
+                return Task::batch([clip, vault, vault_pages, js_dlg, http_auth, launched]);
             }
             Msg::Bus(message) => {
                 self.windows.update(&message);
@@ -3416,6 +3416,11 @@ impl<E: Engine> App<E> {
         ];
         if self.needs_chrome_poll_timer() {
             subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick));
+        }
+        // An agent call waiting (on the engine, or a `wait` on its page):
+        // one 120 ms poll for its checks and deadlines while any is.
+        if self.agent.has_pending() {
+            subs.push(iced::time::every(Duration::from_millis(120)).map(|_| Msg::Tick));
         }
         if self
             .nav_hold
