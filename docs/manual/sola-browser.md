@@ -2,7 +2,7 @@
 
 Browser is Sola's web browser. It is one program, `sola-browser`, in
 Oath's `pkg:sola-browser`: Sola's own chrome, built with iced, around
-Chromium's engine, CEF 156, which renders each page off-screen on the CPU
+Chromium's engine, CEF 158, which renders each page off-screen on the CPU
 in a helper process. The chrome has the location bar, find, downloads,
 the page's dialogs, and a panel onto your Bitwarden vault, which
 [Vault](sola-vault.md)'s service holds. Browser also hosts
