@@ -11,9 +11,12 @@ use sola_kit::components::text_input::text_input;
 use sola_kit::components::toolbar::toolbar_icon_tip;
 use sola_kit::fonts;
 
+use super::audio_bar::{ActiveAudio, view_inline_audio};
 use super::list::{avatar, h_hairline};
-use super::{App, Msg, alias_id, editor_id, style, thread_id, when};
+use super::style::{self, MediaIcon};
+use super::{App, Msg, alias_id, editor_id, thread_id, when};
 use crate::engine::duration;
+use crate::media::{self, MediaKind};
 use crate::store::chats::{Attachment, Bubble, Fetch, Kind, Status};
 
 /// A bubble is no wider than this.
@@ -176,10 +179,13 @@ impl App {
                 );
             }
             for attachment in &bubble.attachments {
-                inside = inside.push(view_attachment(attachment, out));
+                inside = inside.push(view_attachment(attachment, out, self.audio.as_ref()));
             }
             if !bubble.body.is_empty() {
                 inside = inside.push(body(&bubble.body, out));
+                for (url, kind, display_name) in media::extract_media_links(&bubble.body) {
+                    inside = inside.push(view_media_link(url, kind, display_name, out, self.audio.as_ref()));
+                }
             }
         }
         let mut meta = when::time(bubble.sent_at);
@@ -295,7 +301,8 @@ impl App {
             for (index, file) in self.files.iter().enumerate() {
                 let name = file.file_name().and_then(|name| name.to_str()).unwrap_or("file");
                 let extension = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-                // A picture shows as itself, any other file by its name.
+                // A picture shows as itself; playable/viewable media opens in-app on click.
+                let path_str = file.to_string_lossy().into_owned();
                 let what: Element<'_, Msg> = match extension.as_str() {
                     "png" | "jpg" | "jpeg" | "gif" | "webp" => {
                         let thumb = image(image::Handle::from_path(file))
@@ -304,14 +311,41 @@ impl App {
                             .border_radius(RADIUS_SM);
                         button(thumb)
                             .on_press(Msg::ViewImage {
-                                path: file.to_string_lossy().into_owned(),
+                                path: path_str,
                                 name: Some(name.to_owned()),
                             })
                             .padding(0)
                             .style(style::bare)
                             .into()
                     }
-                    _ => kit_text::caption(name).into(),
+                    _ => match media::extension_kind(&extension) {
+                        Some(kind) => {
+                            let (icon, press) = match kind {
+                                MediaKind::Audio => (
+                                    MediaIcon::Audio,
+                                    Msg::PlayAudio { path: path_str, name: Some(name.to_owned()) },
+                                ),
+                                MediaKind::Video => (
+                                    MediaIcon::Video,
+                                    Msg::ViewVideo { path: path_str, name: Some(name.to_owned()) },
+                                ),
+                                MediaKind::Pdf => (
+                                    MediaIcon::Pdf,
+                                    Msg::ViewPdf { path: path_str, name: Some(name.to_owned()) },
+                                ),
+                            };
+                            button(
+                                row![style::media_icon_themed(icon, 14), kit_text::caption(name)]
+                                    .spacing(SPACE_XS)
+                                    .align_y(Alignment::Center),
+                            )
+                            .on_press(press)
+                            .padding(0)
+                            .style(style::bare)
+                            .into()
+                        }
+                        None => kit_text::caption(name).into(),
+                    },
                 };
                 files = files.push(
                     container(
@@ -381,20 +415,16 @@ fn first_lines(text: &str, lines: usize) -> String {
 /// A message's text, its web addresses made to open.
 fn body(text: &str, outgoing: bool) -> Element<'_, Msg> {
     let mut spans = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("https://").or_else(|| rest.find("http://")) {
-        let end = rest[start..].find(char::is_whitespace).map_or(rest.len(), |end| start + end);
-        // A full stop or a bracket after an address is the sentence's.
-        let url = rest[start..end].trim_end_matches(['.', ',', ')', ']', '!', '?', ';', ':', '"', '\'']);
-        let end = start + url.len();
-        if start > 0 {
-            spans.push(span(&rest[..start]));
+    let mut cursor = 0;
+    for (start, end, url) in media::find_urls(text) {
+        if start > cursor {
+            spans.push(span(&text[cursor..start]));
         }
         spans.push(span(url).underline(true).link(url.to_owned()));
-        rest = &rest[end..];
+        cursor = end;
     }
-    if !rest.is_empty() {
-        spans.push(span(rest));
+    if cursor < text.len() {
+        spans.push(span(&text[cursor..]));
     }
     rich_text(spans)
         .size(14)
@@ -411,7 +441,65 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn view_attachment(attachment: &Attachment, outgoing: bool) -> Element<'_, Msg> {
+fn view_media_link<'a>(
+    url: String,
+    kind: MediaKind,
+    display_name: String,
+    outgoing: bool,
+    active_audio: Option<&'a ActiveAudio>,
+) -> Element<'a, Msg> {
+    if kind == MediaKind::Audio {
+        // Inline audio card inside the bubble; fetches only when clicked.
+        let is_this = active_audio.is_some_and(|a| a.key == url);
+        if is_this {
+            let active = active_audio.expect("checked is_some");
+            return view_inline_audio(
+                Some(active),
+                active.key.as_str(),
+                active.source.title("Audio"),
+                "Audio link · Play in app".into(),
+                outgoing,
+                Msg::OpenLink(url),
+            );
+        }
+        let body = row![
+            container(style::media_icon_bubble(MediaIcon::Play, 16, outgoing)).padding(Padding::from([4.0, 6.0])),
+            column![
+                text(display_name).size(13).font(fonts::ui_medium()),
+                text("Audio link · Play in app").size(11).style(faded(outgoing)),
+            ]
+            .spacing(2),
+        ]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center);
+        let card = container(body).padding(Padding::from([SPACE_SM, SPACE_MD])).style(style::quote(outgoing));
+        return button(card).on_press(Msg::OpenLink(url)).padding(0).style(style::bare).into();
+    }
+
+    let (icon, subtitle) = match kind {
+        MediaKind::Video => (MediaIcon::Video, "Video link · Play in app"),
+        MediaKind::Pdf => (MediaIcon::Pdf, "PDF link · View in app"),
+        MediaKind::Audio => unreachable!(),
+    };
+    let content = row![
+        container(style::media_icon_bubble(icon, 16, outgoing)).padding(Padding::from([2.0, 4.0])),
+        column![
+            text(display_name).size(13).font(fonts::ui_medium()),
+            text(subtitle).size(11).style(faded(outgoing)),
+        ]
+        .spacing(2),
+    ]
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center);
+    let card = container(content).padding(Padding::from([SPACE_SM, SPACE_MD])).style(style::quote(outgoing));
+    button(card).on_press(Msg::OpenLink(url)).padding(0).style(style::bare).into()
+}
+
+fn view_attachment<'a>(
+    attachment: &'a Attachment,
+    outgoing: bool,
+    active_audio: Option<&'a ActiveAudio>,
+) -> Element<'a, Msg> {
     let picture = attachment.content_type.starts_with("image/");
     if let (true, Fetch::Here, Some(path)) = (picture, attachment.state, &attachment.path) {
         // Fit the picture in a square, keeping its shape where we know it.
@@ -434,24 +522,82 @@ fn view_attachment(attachment: &Attachment, outgoing: bool) -> Element<'_, Msg> 
         // As far from the bubble's top and bottom as from its sides.
         return container(open).padding(Padding::from([SPACE_SM, 0.0])).into();
     }
-    let what = match attachment.content_type.split('/').next() {
-        Some("image") => "Photo",
-        Some("video") => "Video",
-        Some("audio") => "Audio",
-        _ => "File",
+
+    let media_kind = media::attachment_kind(
+        &attachment.content_type,
+        attachment.file_name.as_deref(),
+        attachment.path.as_deref(),
+    );
+
+    if let (Some(MediaKind::Audio), Fetch::Here, Some(path)) = (media_kind, attachment.state, &attachment.path) {
+        let name = attachment.file_name.as_deref().unwrap_or("Audio");
+        let subtitle = format!("Audio · {} · Play", size(attachment.size));
+        return view_inline_audio(
+            active_audio,
+            path.as_str(),
+            name,
+            subtitle,
+            outgoing,
+            Msg::PlayAudio { path: path.clone(), name: attachment.file_name.clone() },
+        );
+    }
+
+    let what = match media_kind {
+        Some(kind) => kind.label(),
+        None => match attachment.content_type.split('/').next() {
+            Some("image") => "Photo",
+            Some("video") => "Video",
+            Some("audio") => "Audio",
+            _ => "File",
+        },
     };
     let name = attachment.file_name.as_deref().unwrap_or(what);
-    let (state, press) = match (attachment.state, &attachment.path) {
-        (Fetch::Here, Some(path)) => ("Open", Some(Msg::OpenFile(path.clone()))),
-        (Fetch::Fetching, _) => ("Fetching…", None),
-        (Fetch::Failed, _) => ("Not fetched. Try again", Some(Msg::Fetch(attachment.id))),
+    let (state, press) = match (media_kind, attachment.state, &attachment.path) {
+        (Some(MediaKind::Video), Fetch::Here, Some(path)) => (
+            "Play",
+            Some(Msg::ViewVideo { path: path.clone(), name: attachment.file_name.clone() }),
+        ),
+        (Some(MediaKind::Pdf), Fetch::Here, Some(path)) => (
+            "View",
+            Some(Msg::ViewPdf { path: path.clone(), name: attachment.file_name.clone() }),
+        ),
+        (Some(kind), Fetch::Failed, _) => (
+            "Not fetched. Try again",
+            Some(Msg::FetchAndOpen { attachment: attachment.id, kind }),
+        ),
+        (Some(kind), Fetch::Waiting, _) => (
+            "Download",
+            Some(Msg::FetchAndOpen { attachment: attachment.id, kind }),
+        ),
+        (_, Fetch::Here, Some(path)) => ("Open", Some(Msg::OpenFile(path.clone()))),
+        (_, Fetch::Fetching, _) => ("Fetching…", None),
+        (_, Fetch::Failed, _) => ("Not fetched. Try again", Some(Msg::Fetch(attachment.id))),
         _ => ("Download", Some(Msg::Fetch(attachment.id))),
     };
+
     let label = column![
         text(name).size(14).font(fonts::ui_medium()),
-        text(format!("{what} · {} · {state}", size(attachment.size))).size(12),
+        text(format!("{what} · {} · {state}", size(attachment.size))).size(12).style(faded(outgoing)),
     ]
     .spacing(SPACE_XS);
-    let card = container(label).padding(Padding::from([SPACE_SM, SPACE_MD])).style(style::quote(outgoing));
+
+    let inner: Element<'a, Msg> = match media_kind {
+        Some(kind) => {
+            let icon = match kind {
+                MediaKind::Audio => MediaIcon::Audio,
+                MediaKind::Video => MediaIcon::Video,
+                MediaKind::Pdf => MediaIcon::Pdf,
+            };
+            row![
+                container(style::media_icon_bubble(icon, 18, outgoing)).padding(Padding::from([2.0, 4.0])),
+                label,
+            ]
+            .spacing(SPACE_SM)
+            .align_y(Alignment::Center)
+            .into()
+        }
+        None => label.into(),
+    };
+    let card = container(inner).padding(Padding::from([SPACE_SM, SPACE_MD])).style(style::quote(outgoing));
     button(card).on_press_maybe(press).padding(0).style(style::bare).into()
 }

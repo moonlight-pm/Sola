@@ -1,8 +1,11 @@
 //! Styles for the panes, drawn as Mail's: the list on the raised fill, the
 //! thread on the window's face, hairlines between.
 
-use iced::widget::{button, container, text_editor};
-use iced::{Background, Border, Color, Theme};
+use std::sync::OnceLock;
+
+use iced::widget::{button, container, slider, svg, text_editor};
+use iced::{Background, Border, Color, Element, Length, Shadow, Theme, Vector};
+use sola_kit::components::icon::icon_handle;
 use sola_kit::components::style::{HAIRLINE_A, RADIUS_LG, RADIUS_MD, RADIUS_PILL, mix, mix_white, on_color};
 use sola_kit::components::text_input;
 
@@ -290,4 +293,207 @@ pub fn search(theme: &Theme, status: text_input::Status) -> text_input::Style {
         value: p.background.base.text,
         selection: mix_white(raised, 0.16),
     }
+}
+
+/// Elevated dark card inside the Video/PDF overlay (loading / error states).
+pub fn lightbox_card(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.11, 0.11, 0.13, 0.96))),
+        text_color: Some(Color::WHITE),
+        border: Border {
+            radius: RADIUS_LG.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A rendered PDF page sheet sitting on the dark viewer backdrop.
+pub fn pdf_page(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::WHITE)),
+        text_color: Some(Color::from_rgb(0.35, 0.35, 0.38)),
+        border: Border {
+            radius: 3.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Docked Now Playing bar above the composer.
+pub fn audio_bar(theme: &Theme) -> container::Style {
+    let p = theme.extended_palette();
+    container::Style {
+        background: Some(Background::Color(raised_color(theme))),
+        text_color: Some(p.background.base.text),
+        ..container::Style::default()
+    }
+}
+
+/// Compact dark-bar slider for the in-app video transport bar.
+pub fn lightbox_slider(theme: &Theme, status: slider::Status) -> slider::Style {
+    let accent = theme.extended_palette().primary.base.color;
+    let handle_color = match status {
+        slider::Status::Hovered | slider::Status::Dragged => Color::WHITE,
+        slider::Status::Active => Color::from_rgba(1.0, 1.0, 1.0, 0.9),
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(accent),
+                Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.22)),
+            ),
+            width: 4.0,
+            border: Border { radius: 2.0.into(), width: 0.0, color: Color::TRANSPARENT },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 6.0 },
+            background: Background::Color(handle_color),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// Compact slider for inline bubble and docked audio players.
+pub fn audio_slider(outgoing: bool) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |theme, status| {
+        let fill = bubble_color(theme, outgoing);
+        let ink = on_color(fill);
+        let track_bg = Color { a: 0.26, ..ink };
+        let active = match status {
+            slider::Status::Hovered | slider::Status::Dragged => ink,
+            slider::Status::Active => Color { a: 0.9, ..ink },
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (Background::Color(active), Background::Color(track_bg)),
+                width: 4.0,
+                border: Border { radius: 2.0.into(), width: 0.0, color: Color::TRANSPARENT },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: 5.5 },
+                background: Background::Color(active),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+        }
+    }
+}
+
+/// Compact slider for the docked Now Playing bar on the raised theme surface.
+pub fn bar_slider(theme: &Theme, status: slider::Status) -> slider::Style {
+    let p = theme.extended_palette();
+    let accent = p.primary.base.color;
+    let handle = match status {
+        slider::Status::Hovered | slider::Status::Dragged => p.background.base.text,
+        slider::Status::Active => accent,
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(accent),
+                Background::Color(Color { a: 0.22, ..p.background.base.text }),
+            ),
+            width: 4.0,
+            border: Border { radius: 2.0.into(), width: 0.0, color: Color::TRANSPARENT },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 5.5 },
+            background: Background::Color(handle),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// Cached SVG icon handles so repeatedly rendered media controls pay zero disk I/O.
+#[derive(Clone, Copy)]
+pub enum MediaIcon {
+    Play,
+    Pause,
+    Replay,
+    VolumeOn,
+    VolumeOff,
+    Video,
+    Audio,
+    Pdf,
+    Close,
+}
+
+fn cached_handle(icon: MediaIcon) -> svg::Handle {
+    match icon {
+        MediaIcon::Play => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/play")).clone()
+        }
+        MediaIcon::Pause => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/pause")).clone()
+        }
+        MediaIcon::Replay => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/rotate-ccw")).clone()
+        }
+        MediaIcon::VolumeOn => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/volume-2")).clone()
+        }
+        MediaIcon::VolumeOff => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/volume-x")).clone()
+        }
+        MediaIcon::Video => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/film")).clone()
+        }
+        MediaIcon::Audio => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/audio-lines")).clone()
+        }
+        MediaIcon::Pdf => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/file-text")).clone()
+        }
+        MediaIcon::Close => {
+            static H: OnceLock<svg::Handle> = OnceLock::new();
+            H.get_or_init(|| icon_handle("lucide/x")).clone()
+        }
+    }
+}
+
+pub fn media_icon<'a, Msg: 'a>(icon: MediaIcon, size: u16, color: Color) -> Element<'a, Msg> {
+    svg(cached_handle(icon))
+        .width(Length::Fixed(size as f32))
+        .height(Length::Fixed(size as f32))
+        .style(move |_theme: &Theme, _| svg::Style { color: Some(color) })
+        .into()
+}
+
+pub fn media_icon_themed<'a, Msg: 'a>(icon: MediaIcon, size: u16) -> Element<'a, Msg> {
+    svg(cached_handle(icon))
+        .width(Length::Fixed(size as f32))
+        .height(Length::Fixed(size as f32))
+        .style(|theme: &Theme, _| svg::Style {
+            color: Some(theme.extended_palette().background.base.text),
+        })
+        .into()
+}
+
+pub fn media_icon_bubble<'a, Msg: 'a>(icon: MediaIcon, size: u16, outgoing: bool) -> Element<'a, Msg> {
+    svg(cached_handle(icon))
+        .width(Length::Fixed(size as f32))
+        .height(Length::Fixed(size as f32))
+        .style(move |theme: &Theme, _| svg::Style {
+            color: Some(on_color(bubble_color(theme, outgoing))),
+        })
+        .into()
 }

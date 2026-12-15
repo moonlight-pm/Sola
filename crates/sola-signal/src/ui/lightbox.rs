@@ -106,8 +106,8 @@ impl App {
         }
         right = right
             .push(btn(if lightbox.copied { "Copied" } else { "Copy" }, Some(Msg::CopyViewedImage)))
-            .push(btn(if lightbox.saved { "Saved" } else { "Save As…" }, Some(Msg::SaveViewedImage)))
-            .push(btn("Close", Some(Msg::CloseImage)));
+            .push(btn(if lightbox.saved { "Saved" } else { "Save As…" }, Some(Msg::SaveViewed)))
+            .push(btn("Close", Some(Msg::CloseViewer)));
 
         let bar = container(
             row![left, Space::new().width(Length::Fill), right]
@@ -138,7 +138,7 @@ impl App {
         .center_y(Length::Fill);
 
         // Clicking anywhere on the backdrop or picture closes the viewer.
-        let canvas = mouse_area(picture).on_press(Msg::CloseImage);
+        let canvas = mouse_area(picture).on_press(Msg::CloseViewer);
 
         let overlay = container(column![bar, hairline, canvas])
             .width(Length::Fill)
