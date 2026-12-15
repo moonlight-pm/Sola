@@ -9,11 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::{App, BLANK_URL, Msg};
+use crate::app::{App, BLANK_URL};
 use crate::ax::{self, RefEntry};
 use crate::chord::{self, CdpKeyEvent};
 use crate::engine::{Cmd, Engine, NavCmd, TabId, TabInfo};
-use iced::Task;
 use sola_call::Incoming;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
