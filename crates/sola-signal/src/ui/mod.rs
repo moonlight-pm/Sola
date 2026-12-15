@@ -1,19 +1,24 @@
 //! The window: conversations beside the open one, drawn as Mail is. It
 //! reads the store itself and asks the engine for everything else.
 
+mod audio_bar;
 pub mod bridge;
 mod compose;
 mod lightbox;
 mod list;
+mod pdf_viewer;
 mod style;
 mod thread;
+mod video_surface;
+mod video_viewer;
 mod when;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iced::widget::{Id as WidgetId, Space, column, container, image, row, text_editor};
+use iced::widget::scrollable::Viewport;
+use iced::widget::{Id as WidgetId, Space, Stack, column, container, image, row, text_editor};
 use iced::{Element, Event as IcedEvent, Length, Subscription, Task, Theme, event, keyboard, window};
 use sola_bus::Message;
 use sola_bus::topics::{AppNotification, Topic};
@@ -26,10 +31,17 @@ use sola_kit::components::text_input::{self, MenuEdit, MenuEdited};
 use sola_kit::theme::default_theme;
 
 use crate::engine::{Command, Event, lookup};
-use crate::store::chats::{Bubble, Chat, Id, Recipient};
+use crate::media::audio::AudioPlayer;
+use crate::media::pdf::PdfSession;
+use crate::media::video::VideoPlayer;
+use crate::media::{self, FetchError, MediaKind, MediaSource};
+use crate::store::chats::{Bubble, Chat, Fetch, Id, Recipient};
+use audio_bar::{ActiveAudio, AudioState};
 use bridge::{store, tell};
 use compose::{Compose, LookupState};
 use lightbox::Lightbox;
+use pdf_viewer::{PdfDocState, PdfState, PdfViewer};
+use video_viewer::{VideoState, VideoViewer};
 
 pub const APP_ID: &str = "sola-signal";
 /// Messages of a thread shown at first, and added by "Earlier messages".
@@ -42,8 +54,59 @@ const TYPING: Duration = Duration::from_secs(30);
 const TYPING_CHECK: Duration = Duration::from_secs(1);
 /// How often what changed is read again from the store.
 const SETTLE: Duration = Duration::from_millis(120);
+/// Video presentation refresh cadence while playing (zero ticks when paused).
+const VIDEO_TICK: Duration = Duration::from_millis(16);
+/// Audio scrubber refresh cadence while playing (zero ticks when paused).
+const AUDIO_TICK: Duration = Duration::from_millis(100);
 /// The name this device goes by on the phone's list of linked devices.
 const DEVICE_NAME: &str = "Sola";
+
+/// One-shot container carrying a non-`Clone` worker handle across an Iced `Msg`.
+pub struct Handover<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Clone for Handover<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Handover<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(Some(value))))
+    }
+
+    pub fn take(&self) -> Option<T> {
+        self.0.lock().ok()?.take()
+    }
+}
+
+impl<T> std::fmt::Debug for Handover<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handover(..)")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LoadError {
+    HtmlPage,
+    Message(String),
+}
+
+impl LoadError {
+    fn from_fetch(err: FetchError) -> Self {
+        match err {
+            FetchError::HtmlPage => LoadError::HtmlPage,
+            other => LoadError::Message(other.to_string()),
+        }
+    }
+
+    fn into_parts(self) -> (String, bool) {
+        match self {
+            LoadError::HtmlPage => (FetchError::HtmlPage.to_string(), true),
+            LoadError::Message(msg) => (msg, false),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -92,14 +155,55 @@ pub enum Msg {
     Picker(PickerMsg),
     Unattach(usize),
     Fetch(Id),
+    FetchAndOpen { attachment: Id, kind: MediaKind },
     ViewImage { path: String, name: Option<String> },
-    CloseImage,
+    ViewVideo { path: String, name: Option<String> },
+    ViewPdf { path: String, name: Option<String> },
+    PlayAudio { path: String, name: Option<String> },
+    CloseViewer,
     StepImage(isize),
     CopyViewedImage,
     ImageCopied(Result<(), String>),
-    SaveViewedImage,
+    SaveViewed,
+    SaveActiveAudio,
     OpenFile(String),
     OpenLink(String),
+    /// Always hand a URL to the external browser (bypassing in-app media handling).
+    OpenExternal(String),
+    VideoReady {
+        request_id: u64,
+        downloaded: Option<PathBuf>,
+        result: Result<Handover<VideoPlayer>, LoadError>,
+    },
+    VideoTick,
+    VideoToggle,
+    VideoSeek(f64),
+    VideoSeekRelative(f64),
+    VideoVolume(f32),
+    VideoToggleMute,
+    PdfReady {
+        request_id: u64,
+        downloaded: Option<PathBuf>,
+        result: Result<Handover<PdfSession>, LoadError>,
+    },
+    PdfPageReady {
+        request_id: u64,
+        rendered: Option<(usize, u64, image::Handle)>,
+    },
+    PdfScrolled(Viewport),
+    PdfStepPage(isize),
+    PdfZoomStep(isize),
+    PdfZoomReset,
+    AudioReady {
+        request_id: u64,
+        downloaded: Option<PathBuf>,
+        result: Result<Handover<AudioPlayer>, LoadError>,
+    },
+    AudioTick,
+    AudioToggle,
+    AudioSeek(f64),
+    AudioToggleMute,
+    AudioClose,
     Earlier,
     Relink,
     /// Write our own name for whoever the open conversation is with.
@@ -126,9 +230,42 @@ enum Wire {
     Offline,
 }
 
+enum SaveTarget {
+    Viewer,
+    Audio,
+}
+
 enum Picker {
     Attach(FilePicker),
-    Save { picker: FilePicker, source: PathBuf },
+    Save { picker: FilePicker, source: PathBuf, target: SaveTarget },
+}
+
+enum Viewer {
+    Image(Lightbox),
+    Video(VideoViewer),
+    Pdf(PdfViewer),
+}
+
+impl Viewer {
+    fn is_video_playing(&self) -> bool {
+        matches!(self, Viewer::Video(v) if v.is_playing())
+    }
+
+    fn save_info(&self) -> Option<(&'static str, PathBuf, String)> {
+        match self {
+            Viewer::Image(lb) => Some(("Save image", PathBuf::from(&lb.path), lb.suggested_name())),
+            Viewer::Video(v) => Some(("Save video", v.source.local_path()?.to_path_buf(), v.suggested_name())),
+            Viewer::Pdf(p) => Some(("Save PDF", p.source.local_path()?.to_path_buf(), p.suggested_name())),
+        }
+    }
+
+    fn mark_saved(&mut self) {
+        match self {
+            Viewer::Image(lb) => lb.saved = true,
+            Viewer::Video(v) => v.saved = true,
+            Viewer::Pdf(p) => p.saved = true,
+        }
+    }
 }
 
 impl Picker {
@@ -174,7 +311,11 @@ pub struct App {
     picker: Option<Picker>,
     last_dir: Option<PathBuf>,
     compose: Option<Compose>,
-    lightbox: Option<Lightbox>,
+    viewer: Option<Viewer>,
+    audio: Option<ActiveAudio>,
+    media_volume: f32,
+    media_muted: bool,
+    pending_open: Option<(Id, MediaKind)>,
     request_seq: u64,
 }
 
@@ -222,12 +363,17 @@ impl App {
             picker: None,
             last_dir: None,
             compose: None,
-            lightbox: None,
+            viewer: None,
+            audio: None,
+            media_volume: 1.0,
+            media_muted: false,
+            pending_open: None,
             request_seq: 0,
         };
         app.take_account();
-        // Pictures pasted and never sent.
+        // Pictures pasted and never sent, plus on-demand link downloads from earlier runs.
         let _ = std::fs::remove_dir_all(pasted_dir());
+        media::cleanup_link_cache();
         (app, sola_kit::window_ready_task(Msg::WindowReady))
     }
 
@@ -292,18 +438,64 @@ impl App {
         } else {
             Subscription::none()
         };
-        let lightbox_keys = if self.lightbox.is_some() && self.picker.is_none() {
-            event::listen_with(|event, _status, _id| match event {
-                IcedEvent::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
-                    ..
-                }) => Some(Msg::StepImage(-1)),
-                IcedEvent::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
-                    ..
-                }) => Some(Msg::StepImage(1)),
-                _ => None,
-            })
+        let video_tick = if self.viewer.as_ref().is_some_and(Viewer::is_video_playing) {
+            iced::time::every(VIDEO_TICK).map(|_| Msg::VideoTick)
+        } else {
+            Subscription::none()
+        };
+        let audio_tick = if self.audio.as_ref().is_some_and(ActiveAudio::is_playing) {
+            iced::time::every(AUDIO_TICK).map(|_| Msg::AudioTick)
+        } else {
+            Subscription::none()
+        };
+        let viewer_keys = if self.picker.is_none() {
+            match &self.viewer {
+                Some(Viewer::Image(_)) => event::listen_with(|event, _status, _id| match event {
+                    IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
+                        ..
+                    }) => Some(Msg::StepImage(-1)),
+                    IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+                        ..
+                    }) => Some(Msg::StepImage(1)),
+                    _ => None,
+                }),
+                Some(Viewer::Video(_)) => event::listen_with(|event, _status, _id| match event {
+                    IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                        if !modifiers.command() && !modifiers.control() && !modifiers.alt() =>
+                    {
+                        match key.as_ref() {
+                            keyboard::Key::Named(keyboard::key::Named::Space) => Some(Msg::VideoToggle),
+                            keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some(Msg::VideoSeekRelative(-5.0)),
+                            keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some(Msg::VideoSeekRelative(5.0)),
+                            keyboard::Key::Character("m" | "M") => Some(Msg::VideoToggleMute),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }),
+                Some(Viewer::Pdf(_)) => event::listen_with(|event, _status, _id| match event {
+                    IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft | keyboard::key::Named::PageUp)
+                            if !modifiers.command() =>
+                        {
+                            Some(Msg::PdfStepPage(-1))
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowRight | keyboard::key::Named::PageDown)
+                            if !modifiers.command() =>
+                        {
+                            Some(Msg::PdfStepPage(1))
+                        }
+                        keyboard::Key::Character("+" | "=") => Some(Msg::PdfZoomStep(1)),
+                        keyboard::Key::Character("-" | "_") => Some(Msg::PdfZoomStep(-1)),
+                        keyboard::Key::Character("0") => Some(Msg::PdfZoomReset),
+                        _ => None,
+                    },
+                    _ => None,
+                }),
+                None => Subscription::none(),
+            }
         } else {
             Subscription::none()
         };
@@ -311,7 +503,7 @@ impl App {
             bus_subscription().map(Msg::Bus),
             bridge::events().map(Msg::Engine),
             if self.picker.is_some() { FilePicker::keys().map(Msg::Picker) } else { Subscription::none() },
-            lightbox_keys,
+            viewer_keys,
             event::listen_with(|event, _status, _id| match event {
                 IcedEvent::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -323,6 +515,8 @@ impl App {
             }),
             settle,
             typing,
+            video_tick,
+            audio_tick,
         ])
     }
 
@@ -346,6 +540,7 @@ impl App {
                 }
                 if std::mem::take(&mut self.stale_thread) {
                     self.read_thread();
+                    return self.maybe_open_pending();
                 }
             }
             Msg::TypingTick => self.typing.expire(Instant::now()),
@@ -353,7 +548,7 @@ impl App {
                 if self.picker.is_some() {
                     return Task::none();
                 }
-                if self.lightbox.take().is_some() {
+                if self.viewer.take().is_some() {
                     return if self.open.is_some() && self.compose.is_none() {
                         iced::widget::operation::focus(editor_id())
                     } else {
@@ -402,7 +597,7 @@ impl App {
                 if !matches!(self.linked, Linked::Yes) {
                     return Task::none();
                 }
-                self.lightbox = None;
+                self.viewer = None;
                 self.aliasing = None;
                 self.picked = None;
                 self.people = store().recipients().unwrap_or_default();
@@ -413,7 +608,7 @@ impl App {
                 if !matches!(self.linked, Linked::Yes) {
                     return Task::none();
                 }
-                self.lightbox = None;
+                self.viewer = None;
                 self.aliasing = None;
                 self.picked = None;
                 self.people = store().recipients().unwrap_or_default();
@@ -596,26 +791,33 @@ impl App {
                 }
             }
             Msg::Fetch(attachment) => tell(Command::Fetch { attachment }),
+            Msg::FetchAndOpen { attachment, kind } => {
+                self.pending_open = Some((attachment, kind));
+                tell(Command::Fetch { attachment });
+            }
             Msg::ViewImage { path, name } => {
                 self.picked = None;
-                self.lightbox = Some(Lightbox::open(path, name));
+                self.viewer = Some(Viewer::Image(Lightbox::open(path, name)));
             }
-            Msg::CloseImage => {
-                self.lightbox = None;
+            Msg::ViewVideo { path, name } => return self.open_local_video(PathBuf::from(path), name),
+            Msg::ViewPdf { path, name } => return self.open_local_pdf(PathBuf::from(path), name),
+            Msg::PlayAudio { path, name } => return self.open_local_audio(PathBuf::from(path), name),
+            Msg::CloseViewer => {
+                self.viewer = None;
                 if self.open.is_some() && self.compose.is_none() {
                     return iced::widget::operation::focus(editor_id());
                 }
             }
             Msg::StepImage(delta) => {
-                if let Some(current) = &self.lightbox {
+                if let Some(Viewer::Image(current)) = &self.viewer {
                     let images = lightbox::thread_images(&self.thread);
                     if let Some((path, name)) = lightbox::step(&images, &current.path, delta) {
-                        self.lightbox = Some(Lightbox::open(path, name));
+                        self.viewer = Some(Viewer::Image(Lightbox::open(path, name)));
                     }
                 }
             }
             Msg::CopyViewedImage => {
-                if let Some(lightbox) = &self.lightbox {
+                if let Some(Viewer::Image(lightbox)) = &self.viewer {
                     let path = PathBuf::from(&lightbox.path);
                     return Task::perform(
                         async move {
@@ -631,23 +833,241 @@ impl App {
             }
             Msg::ImageCopied(result) => match result {
                 Ok(()) => {
-                    if let Some(lightbox) = &mut self.lightbox {
+                    if let Some(Viewer::Image(lightbox)) = &mut self.viewer {
                         lightbox.copied = true;
                     }
                 }
                 Err(e) => tracing::warn!("copying image to clipboard: {e}"),
             },
-            Msg::SaveViewedImage => {
-                if let Some(lightbox) = &self.lightbox {
-                    let mut picker = FilePicker::save().title("Save image").suggested_name(lightbox.suggested_name());
+            Msg::SaveViewed => {
+                if let Some((title, source, suggested)) = self.viewer.as_ref().and_then(Viewer::save_info) {
+                    let mut picker = FilePicker::save().title(title).suggested_name(suggested);
                     if let Some(dir) = self.last_dir.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from)) {
                         picker = picker.start_dir(dir);
                     }
-                    self.picker = Some(Picker::Save { picker, source: PathBuf::from(&lightbox.path) });
+                    self.picker = Some(Picker::Save { picker, source, target: SaveTarget::Viewer });
+                }
+            }
+            Msg::SaveActiveAudio => {
+                if let Some(audio) = &self.audio
+                    && let Some(source) = audio.source.local_path()
+                {
+                    let mut picker = FilePicker::save().title("Save audio").suggested_name(audio.suggested_name());
+                    if let Some(dir) = self.last_dir.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from)) {
+                        picker = picker.start_dir(dir);
+                    }
+                    self.picker = Some(Picker::Save {
+                        picker,
+                        source: source.to_path_buf(),
+                        target: SaveTarget::Audio,
+                    });
                 }
             }
             Msg::OpenFile(path) => sola_kit::opener::open(&path),
-            Msg::OpenLink(url) => sola_kit::opener::open(&url),
+            Msg::OpenExternal(url) => sola_kit::opener::open(&url),
+            Msg::OpenLink(url) => match media::link_kind(&url) {
+                Some(MediaKind::Audio) => return self.open_remote_audio(url),
+                Some(MediaKind::Video) => return self.open_remote_video(url),
+                Some(MediaKind::Pdf) => return self.open_remote_pdf(url),
+                None => sola_kit::opener::open(&url),
+            },
+            Msg::VideoReady { request_id, downloaded, result } => {
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer
+                    && viewer.request_id == request_id
+                {
+                    if let (Some(dl), MediaSource::Remote { path, .. }) = (downloaded, &mut viewer.source) {
+                        *path = Some(dl);
+                    }
+                    match result {
+                        Ok(handover) => {
+                            if let Some(player) = handover.take() {
+                                let snapshot = player.snapshot();
+                                viewer.state = VideoState::Ready { player, snapshot };
+                            }
+                        }
+                        Err(err) => {
+                            let (message, is_html) = err.into_parts();
+                            viewer.state = VideoState::Failed { message, is_html };
+                        }
+                    }
+                }
+            }
+            Msg::VideoTick => {
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer {
+                    viewer.tick();
+                }
+            }
+            Msg::VideoToggle => {
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer
+                    && let Some(player) = viewer.player()
+                {
+                    player.toggle();
+                    viewer.tick();
+                }
+            }
+            Msg::VideoSeek(secs) => {
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer
+                    && let Some(player) = viewer.player()
+                {
+                    player.seek(secs);
+                    viewer.tick();
+                }
+            }
+            Msg::VideoSeekRelative(delta) => {
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer
+                    && let (Some(player), Some(snap)) = (viewer.player(), viewer.snapshot())
+                {
+                    let target = (snap.position_secs + delta).clamp(0.0, snap.duration_secs.max(0.0));
+                    player.seek(target);
+                    viewer.tick();
+                }
+            }
+            Msg::VideoVolume(vol) => {
+                self.media_volume = vol.clamp(0.0, 1.0);
+                if self.media_volume > 0.001 {
+                    self.media_muted = false;
+                }
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer
+                    && let Some(player) = viewer.player()
+                {
+                    player.set_muted(self.media_muted);
+                    player.set_volume(self.media_volume);
+                    viewer.tick();
+                }
+            }
+            Msg::VideoToggleMute => {
+                self.media_muted = !self.media_muted;
+                if let Some(Viewer::Video(viewer)) = &mut self.viewer
+                    && let Some(player) = viewer.player()
+                {
+                    player.set_muted(self.media_muted);
+                    viewer.tick();
+                }
+            }
+            Msg::PdfReady { request_id, downloaded, result } => {
+                if let Some(Viewer::Pdf(viewer)) = &mut self.viewer
+                    && viewer.request_id == request_id
+                {
+                    if let (Some(dl), MediaSource::Remote { path, .. }) = (downloaded, &mut viewer.source) {
+                        *path = Some(dl);
+                    }
+                    match result {
+                        Ok(handover) => {
+                            if let Some(session) = handover.take() {
+                                let mut doc = PdfDocState::new(session);
+                                let task = doc.schedule_visible(request_id);
+                                viewer.state = PdfState::Ready(doc);
+                                return task;
+                            }
+                        }
+                        Err(err) => {
+                            let (message, is_html) = err.into_parts();
+                            viewer.state = PdfState::Failed { message, is_html };
+                        }
+                    }
+                }
+            }
+            Msg::PdfPageReady { request_id, rendered } => {
+                if let Some((page_index, generation, handle)) = rendered
+                    && let Some(Viewer::Pdf(viewer)) = &mut self.viewer
+                    && viewer.request_id == request_id
+                    && let PdfState::Ready(doc) = &mut viewer.state
+                {
+                    doc.in_flight.remove(&(page_index, generation));
+                    if generation == doc.generation {
+                        doc.cache.insert(page_index, generation, handle);
+                    }
+                }
+            }
+            Msg::PdfScrolled(viewport) => {
+                if let Some(Viewer::Pdf(viewer)) = &mut self.viewer {
+                    let request_id = viewer.request_id;
+                    if let PdfState::Ready(doc) = &mut viewer.state {
+                        return doc.on_scroll(request_id, viewport);
+                    }
+                }
+            }
+            Msg::PdfStepPage(delta) => {
+                if let Some(Viewer::Pdf(viewer)) = &mut self.viewer {
+                    let request_id = viewer.request_id;
+                    if let PdfState::Ready(doc) = &mut viewer.state
+                        && let Some(next) = doc.current_page.checked_add_signed(delta)
+                        && next < doc.page_count()
+                    {
+                        return doc.jump_to(request_id, next);
+                    }
+                }
+            }
+            Msg::PdfZoomStep(delta) => {
+                if let Some(Viewer::Pdf(viewer)) = &mut self.viewer {
+                    let request_id = viewer.request_id;
+                    if let PdfState::Ready(doc) = &mut viewer.state {
+                        return doc.step_zoom(request_id, delta);
+                    }
+                }
+            }
+            Msg::PdfZoomReset => {
+                if let Some(Viewer::Pdf(viewer)) = &mut self.viewer {
+                    let request_id = viewer.request_id;
+                    if let PdfState::Ready(doc) = &mut viewer.state {
+                        return doc.set_zoom(request_id, 1.0);
+                    }
+                }
+            }
+            Msg::AudioReady { request_id, downloaded, result } => {
+                if let Some(audio) = &mut self.audio
+                    && audio.request_id == request_id
+                {
+                    if let (Some(dl), MediaSource::Remote { path, .. }) = (downloaded, &mut audio.source) {
+                        *path = Some(dl);
+                    }
+                    match result {
+                        Ok(handover) => {
+                            if let Some(player) = handover.take() {
+                                let snapshot = player.snapshot();
+                                audio.state = AudioState::Ready { player, snapshot };
+                            }
+                        }
+                        Err(err) => {
+                            let (message, _) = err.into_parts();
+                            audio.state = AudioState::Failed { message };
+                        }
+                    }
+                }
+            }
+            Msg::AudioTick => {
+                if let Some(audio) = &mut self.audio {
+                    audio.tick();
+                }
+            }
+            Msg::AudioToggle => {
+                if let Some(audio) = &mut self.audio
+                    && let Some(player) = audio.player()
+                {
+                    player.toggle();
+                    audio.tick();
+                }
+            }
+            Msg::AudioSeek(secs) => {
+                if let Some(audio) = &mut self.audio
+                    && let Some(player) = audio.player()
+                {
+                    player.seek(secs);
+                    audio.tick();
+                }
+            }
+            Msg::AudioToggleMute => {
+                self.media_muted = !self.media_muted;
+                if let Some(audio) = &mut self.audio
+                    && let Some(player) = audio.player()
+                {
+                    player.set_muted(self.media_muted);
+                    audio.tick();
+                }
+            }
+            Msg::AudioClose => {
+                self.audio = None;
+            }
             Msg::Earlier => {
                 self.limit += PAGE;
                 self.read_thread();
@@ -685,7 +1105,7 @@ impl App {
             Msg::Pasted(Offer::Text(text)) => return self.menu_edit(MenuEdit::Paste(text)),
             Msg::Pasted(Offer::Image { bytes, filename, .. }) => {
                 // A picture goes with a new message, not into an edit of one.
-                if self.lightbox.is_none() && self.compose.is_none() && self.open.is_some() && self.editing.is_none() {
+                if self.viewer.is_none() && self.compose.is_none() && self.open.is_some() && self.editing.is_none() {
                     match keep_pasted(&bytes, &filename) {
                         Ok(path) => self.files.push(path),
                         Err(e) => tracing::error!("keeping a pasted picture: {e:#}"),
@@ -699,10 +1119,201 @@ impl App {
         Task::none()
     }
 
+    fn pause_audio_for_video(&mut self) {
+        if let Some(audio) = &mut self.audio
+            && let Some(player) = audio.player()
+        {
+            player.pause();
+            audio.tick();
+        }
+    }
+
+    fn open_local_video(&mut self, path: PathBuf, name: Option<String>) -> Task<Msg> {
+        self.picked = None;
+        self.pause_audio_for_video();
+        let request_id = self.next_request_id();
+        let volume = self.media_volume;
+        let muted = self.media_muted;
+        self.viewer = Some(Viewer::Video(VideoViewer::loading_local(request_id, path.clone(), name)));
+        Task::perform(
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    VideoPlayer::open(&path, true, volume, muted)
+                        .map(Handover::new)
+                        .map_err(|e| LoadError::Message(e.to_string()))
+                })
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Message(e.to_string())));
+                (None, result)
+            },
+            move |(downloaded, result)| Msg::VideoReady { request_id, downloaded, result },
+        )
+    }
+
+    fn open_remote_video(&mut self, url: String) -> Task<Msg> {
+        self.picked = None;
+        self.pause_audio_for_video();
+        let request_id = self.next_request_id();
+        let name = media::link_display_name(&url, MediaKind::Video);
+        let volume = self.media_volume;
+        let muted = self.media_muted;
+        self.viewer = Some(Viewer::Video(VideoViewer::loading_remote(request_id, url.clone(), name)));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || match media::fetch_url(&url, MediaKind::Video) {
+                    Ok(fetched) => {
+                        let path = fetched.path;
+                        let opened = VideoPlayer::open(&path, true, volume, muted)
+                            .map(Handover::new)
+                            .map_err(|e| LoadError::Message(e.to_string()));
+                        (Some(path), opened)
+                    }
+                    Err(err) => (None, Err(LoadError::from_fetch(err))),
+                })
+                .await
+                .unwrap_or_else(|e| (None, Err(LoadError::Message(e.to_string()))))
+            },
+            move |(downloaded, result)| Msg::VideoReady { request_id, downloaded, result },
+        )
+    }
+
+    fn open_local_pdf(&mut self, path: PathBuf, name: Option<String>) -> Task<Msg> {
+        self.picked = None;
+        let request_id = self.next_request_id();
+        self.viewer = Some(Viewer::Pdf(PdfViewer::loading_local(request_id, path.clone(), name)));
+        Task::perform(
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    PdfSession::open_path(&path)
+                        .map(Handover::new)
+                        .map_err(|e| LoadError::Message(e.to_string()))
+                })
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Message(e.to_string())));
+                (None, result)
+            },
+            move |(downloaded, result)| Msg::PdfReady { request_id, downloaded, result },
+        )
+    }
+
+    fn open_remote_pdf(&mut self, url: String) -> Task<Msg> {
+        self.picked = None;
+        let request_id = self.next_request_id();
+        let name = media::link_display_name(&url, MediaKind::Pdf);
+        self.viewer = Some(Viewer::Pdf(PdfViewer::loading_remote(request_id, url.clone(), name)));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || match media::fetch_url(&url, MediaKind::Pdf) {
+                    Ok(fetched) => {
+                        let path = fetched.path;
+                        let opened = PdfSession::open_path(&path)
+                            .map(Handover::new)
+                            .map_err(|e| LoadError::Message(e.to_string()));
+                        (Some(path), opened)
+                    }
+                    Err(err) => (None, Err(LoadError::from_fetch(err))),
+                })
+                .await
+                .unwrap_or_else(|e| (None, Err(LoadError::Message(e.to_string()))))
+            },
+            move |(downloaded, result)| Msg::PdfReady { request_id, downloaded, result },
+        )
+    }
+
+    fn open_local_audio(&mut self, path: PathBuf, name: Option<String>) -> Task<Msg> {
+        let key = path.to_string_lossy().into_owned();
+        if let Some(audio) = &mut self.audio
+            && audio.key == key
+            && let Some(player) = audio.player()
+        {
+            player.toggle();
+            audio.tick();
+            return Task::none();
+        }
+        let request_id = self.next_request_id();
+        let volume = self.media_volume;
+        let muted = self.media_muted;
+        self.audio = Some(ActiveAudio::loading_local(request_id, path.clone(), name));
+        Task::perform(
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    AudioPlayer::open(&path, true, volume, muted)
+                        .map(Handover::new)
+                        .map_err(|e| LoadError::Message(e.to_string()))
+                })
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Message(e.to_string())));
+                (None, result)
+            },
+            move |(downloaded, result)| Msg::AudioReady { request_id, downloaded, result },
+        )
+    }
+
+    fn open_remote_audio(&mut self, url: String) -> Task<Msg> {
+        if let Some(audio) = &mut self.audio
+            && audio.key == url
+            && let Some(player) = audio.player()
+        {
+            player.toggle();
+            audio.tick();
+            return Task::none();
+        }
+        let request_id = self.next_request_id();
+        let name = media::link_display_name(&url, MediaKind::Audio);
+        let volume = self.media_volume;
+        let muted = self.media_muted;
+        self.audio = Some(ActiveAudio::loading_remote(request_id, url.clone(), name));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || match media::fetch_url(&url, MediaKind::Audio) {
+                    Ok(fetched) => {
+                        let path = fetched.path;
+                        let opened = AudioPlayer::open(&path, true, volume, muted)
+                            .map(Handover::new)
+                            .map_err(|e| LoadError::Message(e.to_string()));
+                        (Some(path), opened)
+                    }
+                    Err(err) => (None, Err(LoadError::from_fetch(err))),
+                })
+                .await
+                .unwrap_or_else(|e| (None, Err(LoadError::Message(e.to_string()))))
+            },
+            move |(downloaded, result)| Msg::AudioReady { request_id, downloaded, result },
+        )
+    }
+
+    fn maybe_open_pending(&mut self) -> Task<Msg> {
+        let Some((att_id, kind)) = self.pending_open else { return Task::none() };
+        let found = self
+            .thread
+            .iter()
+            .flat_map(|b| b.attachments.iter())
+            .find(|a| a.id == att_id);
+        let Some(att) = found else { return Task::none() };
+        match (att.state, att.path.clone()) {
+            (Fetch::Here, Some(path)) => {
+                let name = att.file_name.clone();
+                self.pending_open = None;
+                match kind {
+                    MediaKind::Audio => self.open_local_audio(PathBuf::from(path), name),
+                    MediaKind::Video => self.open_local_video(PathBuf::from(path), name),
+                    MediaKind::Pdf => self.open_local_pdf(PathBuf::from(path), name),
+                }
+            }
+            (Fetch::Failed, _) => {
+                self.pending_open = None;
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
     fn on_bus(&mut self, message: &Message) -> Task<Msg> {
         self.float.update(message);
         apply_theme_update(message, &mut self.theme);
         if is_self_quit(message, APP_ID) {
+            self.viewer = None;
+            self.audio = None;
             self.keep_draft();
             return iced::exit();
         }
@@ -715,19 +1326,23 @@ impl App {
     fn on_menu(&mut self, action: &str) -> Task<Msg> {
         match action {
             "quit" => {
+                self.viewer = None;
+                self.audio = None;
                 self.keep_draft();
                 iced::exit()
             }
-            "cut" if self.lightbox.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::Cut),
-            "copy" if self.lightbox.is_some() && self.picker.is_none() => self.update(Msg::CopyViewedImage),
-            "copy" => self.menu_edit(MenuEdit::Copy),
-            "paste" if self.lightbox.is_none() || self.picker.is_some() => paste(),
-            "select_all" if self.lightbox.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::SelectAll),
-            "find" if self.lightbox.is_none() => iced::widget::operation::focus(search_id()),
+            "cut" if self.viewer.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::Cut),
+            "copy" if matches!(self.viewer, Some(Viewer::Image(_))) && self.picker.is_none() => {
+                self.update(Msg::CopyViewedImage)
+            }
+            "copy" if self.viewer.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::Copy),
+            "paste" if self.viewer.is_none() || self.picker.is_some() => paste(),
+            "select_all" if self.viewer.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::SelectAll),
+            "find" if self.viewer.is_none() => iced::widget::operation::focus(search_id()),
             "new_chat" => self.update(Msg::NewChat),
             "new_group" => self.update(Msg::NewGroup),
-            "attach" if self.open.is_some() && self.compose.is_none() && self.lightbox.is_none() => self.update(Msg::Attach),
-            "alias" if self.compose.is_none() && self.lightbox.is_none() => self.update(Msg::Alias),
+            "attach" if self.open.is_some() && self.compose.is_none() && self.viewer.is_none() => self.update(Msg::Attach),
+            "alias" if self.compose.is_none() && self.viewer.is_none() => self.update(Msg::Alias),
             "connect" => {
                 tell(Command::Connect);
                 Task::none()
@@ -735,7 +1350,7 @@ impl App {
             _ => match (
                 action.strip_prefix("timer:").and_then(|s| s.parse().ok()),
                 self.open,
-                self.compose.is_none() && self.lightbox.is_none(),
+                self.compose.is_none() && self.viewer.is_none(),
             ) {
                 (Some(seconds), Some(conversation), true) => {
                     tell(Command::SetTimer { conversation, seconds });
@@ -754,7 +1369,7 @@ impl App {
 
     fn on_menu_edited(&mut self, edit: MenuEdit, done: Option<MenuEdited>) -> Task<Msg> {
         let Some(done) = done else {
-            if self.lightbox.is_some() || self.compose.is_some() || self.open.is_none() {
+            if self.viewer.is_some() || self.compose.is_some() || self.open.is_none() {
                 return Task::none();
             }
             return match edit {
@@ -819,7 +1434,9 @@ impl App {
                 self.linked = Linked::No { code: None, failed: None };
                 self.open = None;
                 self.compose = None;
-                self.lightbox = None;
+                self.viewer = None;
+                self.audio = None;
+                self.pending_open = None;
                 self.typing.clear();
                 tell(Command::Link { device_name: DEVICE_NAME.into() });
             }
@@ -946,7 +1563,7 @@ impl App {
 
     fn open_conversation(&mut self, conversation: Id) -> Task<Msg> {
         self.compose = None;
-        self.lightbox = None;
+        self.viewer = None;
         if self.open == Some(conversation) {
             return iced::widget::operation::focus(editor_id());
         }
@@ -954,6 +1571,7 @@ impl App {
         self.open = Some(conversation);
         self.limit = PAGE;
         self.picked = None;
+        self.pending_open = None;
         self.aliasing = None;
         self.replying = None;
         self.editing = None;
@@ -1012,17 +1630,24 @@ impl App {
                 self.files.extend(paths);
                 iced::widget::operation::focus(editor_id())
             }
-            (Picker::Save { source, .. }, Outcome::Picked(dest)) => {
+            (Picker::Save { source, target, .. }, Outcome::Picked(dest)) => {
                 if let Some(dir) = dest.parent() {
                     self.last_dir = Some(dir.to_path_buf());
                 }
                 match std::fs::copy(&source, &dest) {
-                    Ok(_) => {
-                        if let Some(lightbox) = &mut self.lightbox {
-                            lightbox.saved = true;
+                    Ok(_) => match target {
+                        SaveTarget::Viewer => {
+                            if let Some(viewer) = &mut self.viewer {
+                                viewer.mark_saved();
+                            }
                         }
-                    }
-                    Err(e) => tracing::warn!("saving image to {}: {e}", dest.display()),
+                        SaveTarget::Audio => {
+                            if let Some(audio) = &mut self.audio {
+                                audio.saved = true;
+                            }
+                        }
+                    },
+                    Err(e) => tracing::warn!("saving media to {}: {e}", dest.display()),
                 }
                 Task::none()
             }
@@ -1034,19 +1659,31 @@ impl App {
         let content: Element<'_, Msg> = match &self.linked {
             Linked::No { code, failed } => self.view_link(code.as_ref(), failed.as_deref()),
             Linked::Yes => {
-                let right = match &self.compose {
+                let right: Element<'_, Msg> = match &self.compose {
                     Some(compose) => self.view_compose(compose),
                     None => self.view_thread(),
                 };
-                row![self.view_list(), list::v_hairline(), right].height(Length::Fill).into()
+                let mut right_pane = column![right].width(Length::Fill).height(Length::Fill);
+                if let Some(bar) = self.view_audio_bar() {
+                    right_pane = right_pane.push(bar);
+                }
+                row![self.view_list(), list::v_hairline(), right_pane].height(Length::Fill).into()
             }
         };
         let body: Element<'_, Msg> =
             container(content).width(Length::Fill).height(Length::Fill).style(style::canvas).into();
-        let body: Element<'_, Msg> = match &self.lightbox {
-            Some(lightbox) => iced::widget::stack![body, self.view_lightbox(lightbox)].into(),
-            None => body,
-        };
+        let viewer_overlay: Option<Element<'_, Msg>> = self.viewer.as_ref().map(|viewer| match viewer {
+            Viewer::Image(lightbox) => self.view_lightbox(lightbox),
+            Viewer::Video(video) => self.view_video(video),
+            Viewer::Pdf(pdf) => self.view_pdf(pdf),
+        });
+        // Keep the base pane inside an unconditional Stack so opening or closing
+        // overlays and file pickers never resets the thread's Scrollable offset.
+        let mut body_stack = Stack::new().push(body);
+        if let Some(overlay) = viewer_overlay {
+            body_stack = body_stack.push(overlay);
+        }
+        let body: Element<'_, Msg> = body_stack.into();
         let framed = sola_kit::window_frame(
             self.float.chrome_any(),
             self.frame_title(),
@@ -1055,10 +1692,11 @@ impl App {
             Msg::TitleResize,
             body,
         );
-        match &self.picker {
-            Some(picker) => iced::widget::stack![framed, picker.inner().overlay().map(Msg::Picker)].into(),
-            None => framed,
+        let mut root_stack = Stack::new().push(framed);
+        if let Some(picker) = &self.picker {
+            root_stack = root_stack.push(picker.inner().overlay().map(Msg::Picker));
         }
+        root_stack.into()
     }
 
     /// Not linked: the code for the phone to scan.

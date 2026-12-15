@@ -30,23 +30,30 @@ zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
+bytemuck = { version = "1", features = ["derive"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+containr = { version = "0.1", features = ["mp4"] }
+hayro = "0.10"
 hkdf = "0.12"
 http = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+libloading = "0.8"
 prost = "0.14"
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
 rusqlite = { version = "0.39", features = ["bundled"] }
+rust_h264 = "0.6"
 rustls = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "id3v1", "id3v2", "mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "flac", "pcm", "exp-video-codecs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
 ureq = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
+wgpu = "27"
 
 [build-dependencies]
 prost-build = "0.14"

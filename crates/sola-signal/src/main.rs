@@ -9,6 +9,7 @@ mod engine;
 mod http;
 mod keys;
 mod link;
+mod media;
 mod net;
 mod proto;
 mod receive;

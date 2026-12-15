@@ -157,12 +157,13 @@ pub const PACKAGES: &[Package] = &[
     app("sola-calendar", &["sola-calendar"], &[]),
     app("sola-mail", &["sola-mail"], &[]),
     // Signal: libsignal's build scripts run cmake over BoringSSL, git to
-    // patch it, and bindgen on libclang (`signal_tools`).
+    // patch it, and bindgen on libclang (`signal_tools`). `libpulse` carries
+    // `libpulse-simple.so.0` for in-app MP3/MP4 audio playback.
     Package {
         name: "sola-signal",
         bins: &["sola-signal"],
         build: &["rust", "pkgconf", "libxkbcommon", "cmake", "git", "libclang"],
-        needs: &[],
+        needs: &["libpulse"],
         ui: true,
         share: false,
         cef: false,
