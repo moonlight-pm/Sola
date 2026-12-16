@@ -951,8 +951,17 @@ cef::wrap_app! {
                 // when the server mishandles range requests (FILE_TOO_SHORT
                 // / hash mismatch / restart from zero). One stream is slower
                 // and finishes.
+                //
+                // FedCM (sign-in through the browser's own account chooser,
+                // which Google's sign-in uses): on CEF 158 the chooser looks
+                // up the tab's browser window, a windowless browser has none,
+                // and the engine dies on a null pointer
+                // (IdentityDialogController::TrySetAccountView). A Figma page
+                // signed in with Google killed its profile's engine every
+                // ~12 s (2026-12-16). Without FedCM, sites fall back to their
+                // own sign-in pop-ups.
                 let no_parallel = CefString::from("disable-features");
-                let no_parallel_val = CefString::from("ParallelDownloading");
+                let no_parallel_val = CefString::from("ParallelDownloading,FedCm");
                 cmd.append_switch_with_value(Some(&no_parallel), Some(&no_parallel_val));
 
                 // A renderer copies each decoded video frame into a GPU
