@@ -2,6 +2,7 @@ mod adopted;
 mod display;
 mod moved;
 mod quit;
+mod saved;
 mod session;
 mod tag;
 mod watch;

@@ -17,9 +17,12 @@ fn apps_file() -> StateFile {
 }
 
 /// The saved open-app set; before the first save, what the bus kept.
-fn load_persisted(file: &StateFile) -> Vec<SessionApp> {
+fn load_persisted(file: &StateFile) -> Vec<Saved> {
     file.load()
-        .or_else(|| sola_bus::state::legacy_section::<Vec<SessionApp>>("SessionApps"))
+        .or_else(|| {
+            sola_bus::state::legacy_section::<Vec<SessionApp>>("SessionApps")
+                .map(|apps| apps.into_iter().map(Saved::from).collect())
+        })
         .unwrap_or_default()
 }
 
@@ -28,6 +31,7 @@ use sola_core::{env, paths};
 
 use crate::adopted::{self, Adopted};
 use crate::display;
+use crate::saved::{self, Saved};
 use crate::tag;
 use crate::watch::{Foreign, Owners};
 
@@ -80,7 +84,9 @@ pub struct Session {
     back_since: Option<(String, Instant)>,
     /// Last session's apps, until sola-river's first window list says which
     /// of them already run ([`Self::restore_session`]).
-    restoring: Option<Vec<SessionApp>>,
+    restoring: Option<Vec<Saved>>,
+    /// Where the open-app set is saved ([`apps_file`]).
+    apps: StateFile,
     /// Saved apps found running at start (not started by this process).
     adopted: Vec<Adopted>,
     /// Apps that aren't Sola's, by app id: they live while they have a
@@ -108,6 +114,7 @@ impl Session {
             lost: Vec::new(),
             back_since: None,
             restoring: None,
+            apps: apps_file(),
             adopted: Vec::new(),
             foreign: HashMap::new(),
             owners: Owners::default(),
@@ -144,21 +151,22 @@ impl Session {
     /// standalone at startup, so a stale-empty `children` (after a bare
     /// restart) can't clobber the persisted set.
     fn emit_session_apps(&mut self) {
-        let pairs = self.children.iter().filter_map(|(app_id, recs)| {
+        let entry = |app_id: &str, command: &str, display: &Option<String>| Saved {
+            app_id: app_id.to_string(),
+            command: command.to_string(),
+            display: display.clone(),
+        };
+        let children = self.children.iter().filter_map(|(app_id, recs)| {
             recs.iter()
                 .find(|r| !r.closing)
-                .map(|r| (app_id.clone(), r.command.clone()))
+                .map(|r| entry(app_id, &r.command, &r.display))
         });
-        let lost = self.lost.iter().map(|l| (l.app_id.clone(), l.command.clone()));
-        let adopted = self.adopted.iter().map(|a| (a.app_id.clone(), a.command.clone()));
+        let lost = self.lost.iter().map(|l| entry(&l.app_id, &l.command, &l.display));
+        let adopted = self.adopted.iter().map(|a| entry(&a.app_id, &a.command, &a.display));
         // Last session's apps not yet restored are still in it.
-        let waiting = self
-            .restoring
-            .iter()
-            .flatten()
-            .map(|a| (a.app_id.clone(), a.command.clone()));
-        let apps = session_apps_from_pairs(pairs.chain(lost).chain(adopted).chain(waiting));
-        apps_file().save(&apps);
+        let waiting = self.restoring.iter().flatten().cloned();
+        let apps = saved::one_per_app(children.chain(lost).chain(adopted).chain(waiting));
+        self.apps.save(&apps);
     }
 
     /// One-shot session restore, on sola-river's first window list (`ws`):
@@ -168,11 +176,13 @@ impl Session {
     /// already running. The "minus what's running" filter makes this
     /// self-correcting: a cold boot relaunches everything; a bare
     /// `sola-session` restart relaunches nothing (apps still up).
-    fn restore_session(&mut self, persisted: &[SessionApp], ws: &[Window]) {
-        let running: HashSet<String> = ws.iter().map(|w| w.app_id.clone()).collect();
+    fn restore_session(&mut self, persisted: &[Saved], ws: &[Window]) {
+        let running = saved::running_apps(ws);
         let children_keys: HashSet<String> = self.children.keys().cloned().collect();
         // Saved apps already running (this process restarted under them):
-        // keep them in the session while they have windows.
+        // keep them in the session while they have windows. Each keeps the
+        // compositor it was saved on: when the list is a gone compositor's
+        // (`saved::running_apps`), the app went with it, and comes back.
         let on = display::live();
         self.adopted = persisted
             .iter()
@@ -180,7 +190,7 @@ impl Session {
             .map(|a| Adopted {
                 app_id: a.app_id.clone(),
                 command: a.command.clone(),
-                display: on.clone(),
+                display: a.display.clone().or_else(|| on.clone()),
                 missing_since: None,
             })
             .collect();
@@ -739,29 +749,16 @@ fn app_log_file(app_id: &str) -> Option<std::fs::File> {
     }
 }
 
-/// Collapse `(app_id, command)` pairs into one `SessionApp` per `app_id`,
-/// sorted by `app_id` for a stable (churn-free) persisted value.
-fn session_apps_from_pairs(
-    pairs: impl IntoIterator<Item = (String, String)>,
-) -> Vec<SessionApp> {
-    let mut apps: Vec<SessionApp> = pairs
-        .into_iter()
-        .map(|(app_id, command)| SessionApp { app_id, command })
-        .collect();
-    apps.sort_by(|a, b| a.app_id.cmp(&b.app_id));
-    apps.dedup_by(|a, b| a.app_id == b.app_id);
-    apps
-}
-
 /// Apps renamed since a session was saved: `(old app id, new app id)`. A
 /// saved command that names the old binary runs the new one.
 const RENAMED: &[(&str, &str)] = &[("sola-workspaces", "sola-projects")];
 
-fn renamed(app: &SessionApp) -> SessionApp {
+fn renamed(app: &Saved) -> Saved {
     match RENAMED.iter().find(|(old, _)| *old == app.app_id) {
-        Some((old, new)) => SessionApp {
+        Some((old, new)) => Saved {
             app_id: new.to_string(),
             command: app.command.replace(old, new),
+            display: app.display.clone(),
         },
         None => app.clone(),
     }
@@ -772,10 +769,10 @@ fn renamed(app: &SessionApp) -> SessionApp {
 /// `Windows` list) and aren't already a tracked child. Keeps restore from
 /// duplicating live apps.
 fn restore_plan(
-    persisted: &[SessionApp],
+    persisted: &[Saved],
     running: &HashSet<String>,
     children_keys: &HashSet<String>,
-) -> Vec<SessionApp> {
+) -> Vec<Saved> {
     let mut seen = HashSet::new();
     persisted
         .iter()
@@ -821,7 +818,7 @@ pub fn run() {
 
     // Last session's apps wait for sola-river's window list
     // ([`Session::on_message`]).
-    session.restoring = Some(load_persisted(&apps_file()));
+    session.restoring = Some(load_persisted(&session.apps));
 
     let poll = Duration::from_millis(500);
     loop {
@@ -920,8 +917,15 @@ fn default_command(app_id: &str) -> String {
 mod tests {
     use super::*;
 
-    fn app(id: &str, cmd: &str) -> SessionApp {
-        SessionApp { app_id: id.into(), command: cmd.into() }
+    fn app(id: &str, cmd: &str) -> Saved {
+        Saved { app_id: id.into(), command: cmd.into(), display: None }
+    }
+
+    /// A session that saves into `dir`, not the real state file.
+    fn session_in(dir: &tempfile::TempDir) -> Session {
+        let mut session = Session::new();
+        session.apps = StateFile::at(dir.path().join("apps.json"));
+        session
     }
 
     fn set(ids: &[&str]) -> HashSet<String> {
@@ -955,7 +959,8 @@ mod tests {
 
     #[test]
     fn last_session_waits_for_the_window_list() {
-        let mut session = Session::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session_in(&dir);
         session.restoring = Some(vec![app("sola-mail", "/no/such/sola-mail")]);
         // A retraction (sola-river gone) says nothing about what runs.
         session.on_message(&windows(false, &["sola-mail"]));
@@ -969,13 +974,54 @@ mod tests {
         assert!(session.children.is_empty());
     }
 
+    /// Its windows have been gone for the whole grace.
+    fn windows_gone_long_enough(session: &mut Session) {
+        session.on_message(&windows(true, &[]));
+        for a in &mut session.adopted {
+            a.missing_since = Some(Instant::now() - adopted::GRACE);
+        }
+        session.settle_adopted();
+    }
+
     #[test]
-    fn session_apps_from_pairs_one_per_app_sorted() {
-        let apps = session_apps_from_pairs([
-            ("sola-terminal".to_string(), "/opt/sola/bin/sola-terminal".to_string()),
-            ("helium".to_string(), "helium".to_string()),
+    fn an_app_adopted_from_a_gone_compositors_list_comes_back() {
+        // canto, 2026-12-16: `oath desk stop` + `oath desk`. The new session
+        // read the ended sola-river's list, which the bus kept: the apps
+        // seemed to run, then their windows were gone, and they were dropped
+        // as closed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session_in(&dir);
+        let mail = Saved { display: Some("1-1".into()), ..app("sola-mail", "/no/such/sola-mail") };
+        session.restoring = Some(vec![mail]);
+        session.on_message(&windows(true, &["sola-mail"]));
+        assert_eq!(session.adopted[0].display.as_deref(), Some("1-1"), "the compositor it was saved on");
+        windows_gone_long_enough(&mut session);
+        let lost: Vec<&str> = session.lost.iter().map(|l| l.app_id.as_str()).collect();
+        assert_eq!(lost, ["sola-mail"], "it went with its compositor");
+        let saved = load_persisted(&session.apps);
+        assert_eq!(saved.iter().map(|a| a.app_id.as_str()).collect::<Vec<_>>(), ["sola-mail"]);
+    }
+
+    #[test]
+    fn an_adopted_app_on_the_live_compositor_closes_when_its_windows_go() {
+        // No compositor saved (a file from before): the live one, as before.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session_in(&dir);
+        session.restoring = Some(vec![app("sola-mail", "/no/such/sola-mail")]);
+        session.on_message(&windows(true, &["sola-mail"]));
+        assert_eq!(session.adopted.len(), 1);
+        windows_gone_long_enough(&mut session);
+        assert!(session.lost.is_empty(), "closed");
+        assert!(load_persisted(&session.apps).is_empty());
+    }
+
+    #[test]
+    fn the_saved_set_is_one_per_app_sorted() {
+        let apps = saved::one_per_app([
+            app("sola-terminal", "/opt/sola/bin/sola-terminal"),
+            app("helium", "helium"),
             // Duplicate app_id (a second instance) collapses to one entry.
-            ("sola-terminal".to_string(), "/opt/sola/bin/sola-terminal".to_string()),
+            app("sola-terminal", "/opt/sola/bin/sola-terminal"),
         ]);
         assert_eq!(apps, vec![
             app("helium", "helium"),
