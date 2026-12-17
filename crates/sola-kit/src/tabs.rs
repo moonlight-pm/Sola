@@ -82,13 +82,31 @@ impl TabWindows {
         settings: window::Settings,
         background: bool,
     ) -> (window::Id, Task<window::Id>) {
-        let (key, opener) = (self.key(id), self.key(opener));
+        let opener_key = self.key(opener);
+        self.open_as_from(self.app_id, id, settings, background, &opener_key)
+    }
+
+    /// [`Self::open_as`], for a tab opened from another tab `opener_key`
+    /// (full bus key `<app_id>/<tab_id>`, or `workspace:<ws_id>`): it lands
+    /// on that tab's workspace, whichever one is showing.
+    pub fn open_as_from(
+        &mut self,
+        app_id: &str,
+        id: &str,
+        settings: window::Settings,
+        background: bool,
+        opener_key: &str,
+    ) -> (window::Id, Task<window::Id>) {
+        let key = format!("{app_id}/{id}");
         if let Ok(mut bus) = crate::app::bus().lock() {
-            if let Err(e) = bus.emit(Topic::TabOpener(TabOpener { key, opener })) {
+            if let Err(e) = bus.emit(Topic::TabOpener(TabOpener {
+                key,
+                opener: opener_key.to_string(),
+            })) {
                 tracing::warn!(tab = %id, "announce tab opener failed: {e:?}");
             }
         }
-        self.open(id, settings, background)
+        self.open_as(app_id, id, settings, background)
     }
 
     /// Open tab `id`'s window as app `app_id`: the tab is that app's (its

@@ -55,6 +55,9 @@ pub fn run(args: Vec<String>) -> i32 {
             if entry.owner == "design" {
                 inject_design_context(method, &mut params);
             }
+            if entry.owner == "browser" {
+                inject_browser_context(method, &mut params);
+            }
             if method == sola_open::OPEN_METHOD {
                 resolve_open_target(&mut params);
             }
@@ -184,6 +187,43 @@ pub(crate) fn inject_design_context(method: &str, params: &mut serde_json::Value
         if let Ok(cwd) = std::env::current_dir() {
             map.insert("path".into(), serde_json::Value::String(cwd.display().to_string()));
         }
+    }
+}
+
+/// The caller's desktop tab key (`<app_id>/<tab_id>`), from `$SOLA_TAB_KEY`
+/// (Terminal / general apps) or `sola-projects/$SOLA_PANE_ID` (Projects).
+fn caller_opener_key_from(tab_key: Option<&str>, pane_id: Option<&str>) -> Option<String> {
+    if let Some(key) = tab_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(key.to_string());
+    }
+    if let Some(pane) = pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("sola-projects/{pane}"));
+    }
+    None
+}
+
+/// `browser tab.open` and `browser open` without `--opener` pass the caller's
+/// tab key so the Browser opens on the caller's desktop workspace and profile.
+pub(crate) fn inject_browser_context(method: &str, params: &mut serde_json::Value) {
+    let tab_key = std::env::var("SOLA_TAB_KEY").ok();
+    let pane_id = std::env::var("SOLA_PANE_ID").ok();
+    inject_browser_context_with(
+        method,
+        params,
+        caller_opener_key_from(tab_key.as_deref(), pane_id.as_deref()),
+    );
+}
+
+fn inject_browser_context_with(
+    method: &str,
+    params: &mut serde_json::Value,
+    opener: Option<String>,
+) {
+    let (Some(map), Some(opener)) = (params.as_object_mut(), opener) else {
+        return;
+    };
+    if (method == "tab.open" || method == sola_open::OPEN_METHOD) && !map.contains_key("opener") {
+        map.insert("opener".into(), serde_json::Value::String(opener));
     }
 }
 
@@ -648,5 +688,34 @@ mod tests {
         assert_eq!(invoke_timeout_secs(&spec, &p), 122);
         let empty = serde_json::json!({});
         assert_eq!(invoke_timeout_secs(&spec, &empty), 8);
+    }
+
+    #[test]
+    fn browser_context_injects_opener_for_open_calls() {
+        assert_eq!(
+            caller_opener_key_from(Some("sola-terminal/t1"), Some("ws-1")).as_deref(),
+            Some("sola-terminal/t1")
+        );
+        assert_eq!(
+            caller_opener_key_from(None, Some("ws-agent")).as_deref(),
+            Some("sola-projects/ws-agent")
+        );
+        assert_eq!(caller_opener_key_from(Some(""), Some("")), None);
+
+        let mut p = serde_json::json!({"url": "https://example.com"});
+        inject_browser_context_with("tab.open", &mut p, Some("sola-projects/ws-agent".into()));
+        assert_eq!(p["opener"], "sola-projects/ws-agent");
+
+        let mut p = serde_json::json!({"url": "https://example.com", "opener": "explicit"});
+        inject_browser_context_with("tab.open", &mut p, Some("sola-projects/ws-agent".into()));
+        assert_eq!(p["opener"], "explicit", "explicit opener wins");
+
+        let mut p = serde_json::json!({"target": "https://example.com"});
+        inject_browser_context_with("open", &mut p, Some("sola-terminal/t1".into()));
+        assert_eq!(p["opener"], "sola-terminal/t1");
+
+        let mut p = serde_json::json!({});
+        inject_browser_context_with("tabs", &mut p, Some("sola-projects/ws-agent".into()));
+        assert!(p.get("opener").is_none());
     }
 }

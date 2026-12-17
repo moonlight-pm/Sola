@@ -33,6 +33,11 @@ impl Stacks {
         self.desks.len()
     }
 
+    /// The index of workspace `id`, if it exists.
+    pub fn desk_by_id(&self, id: &str) -> Option<usize> {
+        self.desks.iter().position(|d| d.id == id)
+    }
+
     /// The id of the workspace `window_id` is on. A pinned window has none:
     /// it is on them all.
     pub fn workspace_of(&self, window_id: u32) -> Option<&str> {

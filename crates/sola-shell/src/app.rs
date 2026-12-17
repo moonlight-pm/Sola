@@ -3977,6 +3977,89 @@ mod hide_tests {
         assert_eq!(shell.focused_window_id, Some(8));
     }
 
+    #[test]
+    fn browser_window_opens_on_caller_workspace_or_explicit_workspace() {
+        use sola_bus::topics::{Tab, TabOpener, Topic};
+        const PROJECTS: &str = "sola-projects";
+        const BROWSER: &str = "sola-browser";
+        let mut shell = test_shell(Vec::new(), None, &[]);
+        shell.windows_seen = true;
+        let send = |shell: &mut Shell, t: Topic| {
+            let mut m = t.to_message();
+            m.sticky = true;
+            let _ = shell.handle_bus(&m);
+        };
+        let pid = std::process::id();
+        let tab = |app: &str, id: &str, seq, background| {
+            Topic::Tab(Tab {
+                key: format!("{app}/{id}"),
+                app_id: app.into(),
+                pid,
+                seq,
+                window_id: None,
+                background,
+                icon: None,
+            })
+        };
+        let mkwin = |wid: u32, app: &str, title: &str| {
+            let mut w = win(wid, app, title);
+            w.pid = Some(pid);
+            w
+        };
+        let main = shell.tabs.showing();
+        let ws2 = shell.tabs.add_workspace("Work");
+        let ws2_id = shell.tabs.workspaces()[ws2].id.clone();
+        let ws3 = shell.tabs.add_workspace("Empty");
+        let ws3_id = shell.tabs.workspaces()[ws3].id.clone();
+
+        // Put a Projects session on ws2, then switch back to main.
+        shell.tabs.show_workspace(ws2);
+        send(&mut shell, tab(PROJECTS, "ws-agent", 1, false));
+        let mut windows = vec![mkwin(10, PROJECTS, "Agent | novus")];
+        send(&mut shell, Topic::Windows(windows.clone()));
+        assert_eq!(shell.tabs.desk_of(10), Some(ws2));
+
+        shell.tabs.show_workspace(main);
+        let mut mail = mkwin(11, "sola-mail", "Mail");
+        mail.pid = Some(pid);
+        windows.push(mail);
+        send(&mut shell, Topic::Windows(windows.clone()));
+        assert_eq!(shell.tabs.showing(), main);
+        assert_eq!(shell.focused_window_id, Some(11));
+
+        // Agent on ws2 opens a browser window behind: lands on ws2 without leaving main.
+        send(
+            &mut shell,
+            Topic::TabOpener(TabOpener {
+                key: format!("{BROWSER}/p1"),
+                opener: format!("{PROJECTS}/ws-agent"),
+            }),
+        );
+        send(&mut shell, tab(BROWSER, "p1", 1, true));
+        windows.push(mkwin(12, BROWSER, "Example"));
+        send(&mut shell, Topic::Windows(windows.clone()));
+        assert_eq!(shell.tabs.desk_of(12), Some(ws2));
+        assert_eq!(shell.tabs.showing(), main);
+        assert_eq!(shell.focused_window_id, Some(11));
+
+        // Explicit empty workspace target (`workspace:<id>`): lands on ws3 behind.
+        send(
+            &mut shell,
+            Topic::TabOpener(TabOpener {
+                key: format!("{BROWSER}/p2"),
+                opener: format!("workspace:{ws3_id}"),
+            }),
+        );
+        send(&mut shell, tab(BROWSER, "p2", 2, true));
+        windows.push(mkwin(13, BROWSER, "Docs"));
+        send(&mut shell, Topic::Windows(windows));
+        assert_eq!(shell.tabs.desk_of(13), Some(ws3));
+        assert_eq!(shell.tabs.showing(), main);
+        assert_eq!(shell.focused_window_id, Some(11));
+        assert_eq!(shell.tabs.workspace_of(12), Some(ws2_id.as_str()));
+        assert_eq!(shell.tabs.workspace_of(13), Some(ws3_id.as_str()));
+    }
+
     fn test_shell(windows: Vec<Window>, focused: Option<&str>, mru: &[&str]) -> Shell {
         let mut window_id_by_key = HashMap::new();
         let mut mru_window_by_app = HashMap::new();

@@ -330,8 +330,10 @@ impl<E: Engine> App<E> {
                 match sola_kit::opener::open_target(&inc) {
                     Some(target) => {
                         let url = crate::util::normalize_url(&target);
-                        tracing::info!(%url, "open: a link from Sola's opener");
-                        self.open_outside_link(url, true);
+                        let opener = param_str(&inc.params, "opener");
+                        let workspace = param_str(&inc.params, "workspace");
+                        tracing::info!(%url, ?opener, ?workspace, "open: a link from Sola's opener");
+                        self.open_outside_link_from(url, true, opener, workspace);
                         inc.reply.ok(serde_json::json!({ "opened": true }));
                     }
                     None => inc.reply.err("open needs a target"),
@@ -551,6 +553,7 @@ impl<E: Engine> App<E> {
                     "active": t.id == self.cached_active,
                     "loading": t.is_loading,
                     "profile": t.profile,
+                    "offscreen": self.offscreen_tabs.contains(&t.id),
                 })
             })
             .collect();
@@ -563,18 +566,54 @@ impl<E: Engine> App<E> {
     fn cli_tab_open(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let url = param_str(params, "url").ok_or_else(|| "missing url".to_string())?;
         let select = param_bool(params, "select");
-        let id = self.open_tab(url.clone(), select);
+        let offscreen = param_bool(params, "offscreen");
+        if offscreen && select {
+            return Err("--offscreen and --select are exclusive".into());
+        }
+        let workspace = param_str(params, "workspace");
+        let opener = param_str(params, "opener");
+        let (target_ws, shell_opener) =
+            self.resolve_caller_target(workspace.as_deref(), opener.as_deref())?;
+        let profile = target_ws
+            .as_deref()
+            .map(crate::profiles::profile_for_workspace)
+            .unwrap_or_else(crate::profiles::showing_profile);
+        let id = self.open_tab_with(url.clone(), select, &profile, shell_opener, offscreen);
         self.agent.pending_nav.insert(id, PendingNav::Url(url));
-        Ok(serde_json::json!({ "id": id.0, "selected": select }))
+        tracing::info!(
+            tab = id.0,
+            select,
+            offscreen,
+            workspace = ?target_ws,
+            %profile,
+            "cli tab.open"
+        );
+        Ok(serde_json::json!({
+            "id": id.0,
+            "selected": select,
+            "offscreen": offscreen,
+            "profile": profile,
+            "workspace": target_ws,
+        }))
     }
 
     fn cli_tab_close(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let id = self.resolve_tab(param_str(params, "tab").as_deref())?;
+        let was_offscreen = self.offscreen_tabs.remove(&id);
+        self.pending_openers.remove(&id);
+        self.offscreen_openers.remove(&id);
+        let visible_count = self
+            .cached_tabs
+            .iter()
+            .filter(|t| t.id != id && !self.offscreen_tabs.contains(&t.id))
+            .count();
         // Reuse CloseTab path via a synthetic update would recurse; inline.
-        if self.cached_tabs.len() <= 1 {
+        if !was_offscreen && visible_count == 0 {
             self.open_tab(BLANK_URL.to_string(), true);
         }
-        self.remember_closed(id);
+        if !was_offscreen {
+            self.remember_closed(id);
+        }
         let was_active = self.cached_active == id;
         if was_active {
             if let Some(new_active) = self.pick_new_active_after_close(id) {
@@ -590,12 +629,18 @@ impl<E: Engine> App<E> {
         self.agent.snaps.remove(&id);
         self.agent.ready.remove(&id);
         self.agent.pending_nav.remove(&id);
-        self.persist_session();
+        if self.agent.last_tab == Some(id) {
+            self.agent.last_tab = None;
+        }
+        if !was_offscreen {
+            self.persist_session();
+        }
         Ok(serde_json::json!({ "ok": true }))
     }
 
     fn cli_tab_focus(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let id = self.resolve_tab(param_str(params, "tab").as_deref())?;
+        self.promote_offscreen_tab(id);
         self.switch_active_tab(id);
         self.persist_session();
         Ok(serde_json::json!({ "id": id.0 }))
@@ -609,7 +654,9 @@ impl<E: Engine> App<E> {
         match self.resolve_tab(param_str(params, "tab").as_deref()) {
             Ok(tab) => {
                 if param_bool(params, "select") {
+                    self.promote_offscreen_tab(tab);
                     self.switch_active_tab(tab);
+                    self.persist_session();
                 }
                 self.engine_nav(tab, NavCmd::LoadUrl(url))
             }

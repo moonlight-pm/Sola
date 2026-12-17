@@ -83,13 +83,16 @@ impl<E: Engine> PageWindows<E> {
 
     /// Open page `tab`'s window as app `app_id` — the browser's, or a web
     /// app's it hosts (its Wayland app id and tab key `<app_id>/<page_id>`;
-    /// `page_id` is the page's stable id). A `background` page joins its
-    /// zone behind, unfocused.
+    /// `page_id` is the page's stable id). When `opener` is given (a full tab
+    /// key `<app>/<id>` or `workspace:<ws_id>`), the shell places the window on
+    /// that opener's workspace instead of the showing one. A `background` page
+    /// joins its zone behind, unfocused.
     pub fn open(
         &mut self,
         app_id: &str,
         tab: TabId,
         page_id: &str,
+        opener: Option<&str>,
         background: bool,
     ) -> Task<window::Id> {
         let slot = Arc::new(FrameSlot::for_page(
@@ -106,7 +109,12 @@ impl<E: Engine> PageWindows<E> {
         if let Some(size) = self.last_size {
             settings.size = size;
         }
-        let (window, task) = self.tabs.open_as(app_id, page_id, settings, background);
+        let (window, task) = match opener {
+            Some(opener) => self
+                .tabs
+                .open_as_from(app_id, page_id, settings, background, opener),
+            None => self.tabs.open_as(app_id, page_id, settings, background),
+        };
         self.opening.asked.insert(window);
         self.slots.lock().unwrap().push(slot.clone());
         self.pages.insert(
@@ -119,7 +127,7 @@ impl<E: Engine> PageWindows<E> {
             },
         );
         self.by_window.insert(window, tab);
-        tracing::info!(tab = tab.0, %page_id, background, "page window");
+        tracing::info!(tab = tab.0, %page_id, ?opener, background, "page window");
         task
     }
 

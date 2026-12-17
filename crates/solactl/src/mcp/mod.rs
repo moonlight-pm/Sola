@@ -26,6 +26,20 @@ Sola desktop call plane. Tools are `<app>_<method>` for the apps running now \
 (the list changes as apps start and quit); each mirrors `solactl <app> <method>`. \
 Path arguments may be relative to your working directory.
 
+Browser (sola-browser): prefer `browser_tab_open` with `offscreen: true` unless \
+the human asks to see the page — it opens a full Chromium page with no window on \
+their screen (excluded from session restore) under your desktop workspace's \
+browser profile (its cookies and sign-ins). Without `offscreen: true`, \
+`browser_tab_open` opens a browser window on your desktop workspace (behind \
+unless `select: true`; pass `workspace` to target another workspace by id, name, \
+or 1-based number). Page calls (`wait`, `snapshot`, `click`, `hover`, `type`, \
+`fill`, `get`, `links`, `select`, `key`, `scroll`, `goto`, `back`, `forward`, \
+`reload`, `stop`, `find`, `find_page`, `screenshot`, `tab_close`) default to the \
+tab you last opened; pass `tab` for another. Only call `browser_tab_focus` (which \
+promotes an offscreen tab to a visible window on your workspace) or pass \
+`select: true` when the human asks to see the page; close offscreen tabs with \
+`browser_tab_close` when done.
+
 Design (sola-design): a canvas is files. `<project>/design/<canvas>/canvas.toml` \
 lists artboards (src, x, y, width, height or \"auto\"); each artboard is an HTML \
 page beside it. Start with design_canvas_new (name; project = your working \
@@ -211,6 +225,8 @@ mod tests {
         assert_eq!(init["capabilities"]["tools"]["listChanged"], true);
         assert!(init["instructions"].as_str().unwrap().contains("design_reload"));
         assert!(init["instructions"].as_str().unwrap().contains("design_canvas_new"));
+        assert!(init["instructions"].as_str().unwrap().contains("browser_tab_open"));
+        assert!(init["instructions"].as_str().unwrap().contains("offscreen: true"));
     }
 
     #[test]

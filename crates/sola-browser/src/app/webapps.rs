@@ -60,8 +60,8 @@ pub struct WebApps {
     /// restored (`--app <id>` started this chrome, or a handoff came early).
     pub launch: Option<String>,
     /// Links from outside that came before the catalog did: where each goes
-    /// is known once the bus has replayed it (url, activate).
-    held_links: Vec<(String, bool)>,
+    /// is known once the bus has replayed it (url, activate, opener, workspace).
+    held_links: Vec<(String, bool, Option<String>, Option<String>)>,
 }
 
 /// The Wrap This Page sheet: the page and the name typed.
@@ -397,25 +397,49 @@ impl<E: Engine> App<E> {
     /// profile, else a Browser page. Waits for the catalog, when the browser has just
     /// started for it.
     pub(crate) fn open_outside_link(&mut self, url: String, activate: bool) {
+        self.open_outside_link_from(url, activate, None, None);
+    }
+
+    /// Like [`Self::open_outside_link`], placing the new window on `opener`'s
+    /// (or `workspace`'s) desktop workspace and profile when provided.
+    pub(crate) fn open_outside_link_from(
+        &mut self,
+        url: String,
+        activate: bool,
+        opener: Option<String>,
+        workspace: Option<String>,
+    ) {
         let bus_up = sola_kit::app::bus().lock().is_ok_and(|b| b.is_connected());
         if !self.replayed && bus_up {
-            self.webapps.held_links.push((url, activate));
+            self.webapps
+                .held_links
+                .push((url, activate, opener, workspace));
             return;
         }
+        let (target_ws, shell_opener) = self
+            .resolve_caller_target(workspace.as_deref(), opener.as_deref())
+            .unwrap_or((None, opener));
+        let profile = target_ws
+            .as_deref()
+            .map(crate::profiles::profile_for_workspace)
+            .unwrap_or_else(crate::profiles::showing_profile);
         let Some(app) = self.webapps.app_for_site(&url).cloned() else {
-            self.open_tab(url, activate);
+            self.open_tab_with(url, activate, &profile, shell_opener, false);
             return;
         };
-        tracing::info!(%url, activate, app = %app.app_id, "outside link → its app");
-        let tab = self.open_tab_beside(url, activate, &crate::profiles::showing_profile());
+        tracing::info!(%url, activate, app = %app.app_id, ?target_ws, "outside link → its app");
+        let tab = self.open_tab_beside(url, activate, &profile);
+        if let Some(op) = shell_opener {
+            self.pending_openers.insert(tab, op);
+        }
         self.webapps.tabs.insert(tab, app.app_id);
         self.persist_session();
     }
 
     /// The bus has replayed the catalog: the links that waited for it.
     pub(crate) fn open_held_links(&mut self) {
-        for (url, activate) in std::mem::take(&mut self.webapps.held_links) {
-            self.open_outside_link(url, activate);
+        for (url, activate, opener, workspace) in std::mem::take(&mut self.webapps.held_links) {
+            self.open_outside_link_from(url, activate, opener, workspace);
         }
     }
 

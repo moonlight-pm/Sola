@@ -1740,6 +1740,10 @@ cef::wrap_display_handler! {
                 crate::cef::mp3::handle_download_request(browser.as_deref(), token.trim());
                 return 1;
             }
+            if let Some(rest) = msg.strip_prefix(crate::mp3_player::POSITION_CONSOLE_PREFIX) {
+                crate::cef::mp3::handle_position_update(browser.as_deref(), rest);
+                return 1;
+            }
 
             #[cfg(feature = "vault")]
             {
@@ -6366,6 +6370,7 @@ fn try_intercept_mp3_download(
         total_bytes,
         autoplay: true,
         downloadable,
+        resume_secs: None,
     };
     tracing::info!(
         browser_id = bid,

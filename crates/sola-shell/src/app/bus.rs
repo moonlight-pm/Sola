@@ -458,11 +458,21 @@ impl Shell {
             // A background tab joins behind the shown one, like a returning one.
             let behind = first_list || self.pairing.background(*wid);
             let kin = self.project_kin(*wid, app_id);
-            let opener = self
-                .tab_openers
-                .remove(&key)
-                .and_then(|k| self.pairing.window_of(&k));
-            let placed = self.tabs.place_near(*wid, app_id, &key, floats, behind, &kin, opener, now);
+            let placed = match self.tab_openers.remove(&key) {
+                Some(k) if k.starts_with("workspace:") => {
+                    let ws = &k["workspace:".len()..];
+                    self.tabs
+                        .place_on_workspace(*wid, app_id, &key, floats, behind, &kin, ws, now)
+                }
+                Some(k) => {
+                    let opener = self.pairing.window_of(&k);
+                    self.tabs
+                        .place_near(*wid, app_id, &key, floats, behind, &kin, opener, now)
+                }
+                None => self
+                    .tabs
+                    .place_near(*wid, app_id, &key, floats, behind, &kin, None, now),
+            };
             placed_any = true;
             tracing::info!(window_id = wid, %app_id, ?placed, "placed window");
             if asked_fullscreen {

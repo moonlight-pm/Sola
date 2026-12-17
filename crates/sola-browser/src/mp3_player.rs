@@ -9,14 +9,46 @@
 //! browser history/location-bar semantics without dumping a file in
 //! `~/Downloads`.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 /// Console prefix emitted by the player's Download button. Only honored when
 /// the payload matches the 128-bit per-page token recorded for that browser id.
 pub const DOWNLOAD_CONSOLE_PREFIX: &str = "__sola_mp3_download__:";
 
+/// Console prefix emitted by the player to persist playback position (`<token>:<secs>`).
+pub const POSITION_CONSOLE_PREFIX: &str = "__sola_mp3_pos__:";
+
+const POSITIONS_VERSION: u32 = 1;
+const MAX_POSITION_ENTRIES: usize = 500;
+const MIN_SAVE_SECS: f64 = 0.25;
+const MAX_SAVE_SECS: f64 = 86_400.0 * 7.0;
+
+/// Volatile signature/expiry query keys stripped when matching saved positions
+/// across re-clicked signed CDN links (other query params like `?id=42` stay).
+const VOLATILE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "sig",
+    "signature",
+    "expires",
+    "exp",
+    "hdnts",
+    "policy",
+    "key-pair-id",
+    "x-amz-signature",
+    "x-amz-date",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-amz-expires",
+    "x-amz-signedheaders",
+    "x-amz-algorithm",
+];
+
 /// Metadata needed to synthesize a player document for one MP3 URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Mp3PlayerSpec {
     /// Final URL to load as the document and `<audio src>`.
     pub audio_url: String,
@@ -28,6 +60,8 @@ pub struct Mp3PlayerSpec {
     pub autoplay: bool,
     /// Whether the player should offer a Download button (false for `file://`).
     pub downloadable: bool,
+    /// Saved play position (seconds) to resume from, if any.
+    pub resume_secs: Option<f64>,
 }
 
 /// Rendered HTML document plus the per-page secrets bound to it.
@@ -41,6 +75,175 @@ pub struct RenderedPlayer {
 /// Strip `#fragment` so UI-thread URLs and IO-thread network request URLs match.
 pub fn strip_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
+}
+
+/// Canonical persistence key for a track's play position.
+///
+/// Drops `#fragment` and well-known volatile expiry/signature query parameters
+/// (e.g. `?token=...`, S3 `X-Amz-*`) while keeping stable query parameters
+/// (e.g. `?id=42`) so distinct tracks never collide and re-clicked signed links
+/// still resume.
+pub fn position_key(url: &str) -> String {
+    let base = strip_fragment(url).trim();
+    let Some((before_q, query)) = base.split_once('?') else {
+        return base.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let key = pair
+                .split_once('=')
+                .map_or(*pair, |(k, _)| k)
+                .trim()
+                .to_ascii_lowercase();
+            !VOLATILE_QUERY_KEYS.contains(&key.as_str())
+        })
+        .collect();
+    if kept.is_empty() {
+        before_q.to_string()
+    } else {
+        format!("{before_q}?{}", kept.join("&"))
+    }
+}
+
+/// Parse `<token>:<seconds>` from a `POSITION_CONSOLE_PREFIX` console payload.
+pub fn parse_position_message(rest: &str) -> Option<(&str, f64)> {
+    let (token, raw_secs) = rest.trim().split_once(':')?;
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let secs: f64 = raw_secs.trim().parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 || secs > MAX_SAVE_SECS {
+        return None;
+    }
+    Some((token, secs))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PositionEntry {
+    position: f64,
+    updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PositionFile {
+    version: u32,
+    #[serde(default)]
+    entries: HashMap<String, PositionEntry>,
+}
+
+impl Default for PositionFile {
+    fn default() -> Self {
+        Self {
+            version: POSITIONS_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+/// Default shared persistence path (`~/.local/share/sola/browser/shared/mp3-positions.json`).
+pub fn positions_path() -> PathBuf {
+    crate::profiles::shared_dir().join("mp3-positions.json")
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_positions_file(path: &Path) -> PositionFile {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PositionFile::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Look up a saved play position for `url` in `path`.
+pub fn load_position_from(path: &Path, url: &str) -> Option<f64> {
+    let file = read_positions_file(path);
+    let key = position_key(url);
+    let entry = file
+        .entries
+        .get(&key)
+        .or_else(|| file.entries.get(strip_fragment(url).trim()))?;
+    (entry.position.is_finite() && entry.position >= MIN_SAVE_SECS && entry.position <= MAX_SAVE_SECS)
+        .then_some(entry.position)
+}
+
+/// Look up a saved play position for `url` in the browser's shared store.
+pub fn load_position(url: &str) -> Option<f64> {
+    load_position_from(&positions_path(), url)
+}
+
+/// Persist (or clear, when `secs < MIN_SAVE_SECS`) the play position for `url`
+/// in `path`, merging with the latest file on disk so concurrent profile
+/// helpers never clobber one another.
+pub fn save_position_to(path: &Path, url: &str, secs: f64, now_ms: u64) {
+    let key = position_key(url);
+    if key.is_empty() {
+        return;
+    }
+    let raw_key = strip_fragment(url).trim();
+    let mut file = read_positions_file(path);
+    file.version = POSITIONS_VERSION;
+
+    if !secs.is_finite() || secs < MIN_SAVE_SECS || secs > MAX_SAVE_SECS {
+        let mut removed = file.entries.remove(&key).is_some();
+        if raw_key != key {
+            removed |= file.entries.remove(raw_key).is_some();
+        }
+        if !removed {
+            return;
+        }
+    } else {
+        let rounded = (secs * 100.0).round() / 100.0;
+        if let Some(prev) = file.entries.get(&key) {
+            if (prev.position - rounded).abs() < 0.01 {
+                return;
+            }
+        }
+        file.entries.insert(
+            key,
+            PositionEntry {
+                position: rounded,
+                updated_ms: now_ms,
+            },
+        );
+        if file.entries.len() > MAX_POSITION_ENTRIES {
+            let mut order: Vec<(String, u64)> = file
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_ms))
+                .collect();
+            order.sort_by_key(|(_, ts)| *ts);
+            let drop_n = file.entries.len().saturating_sub(MAX_POSITION_ENTRIES);
+            for (old_k, _) in order.into_iter().take(drop_n) {
+                file.entries.remove(&old_k);
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(body) = serde_json::to_string_pretty(&file) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Persist (or clear) the play position for `url` in the browser's shared store.
+pub fn save_position(url: &str, secs: f64) {
+    save_position_to(&positions_path(), url, secs, now_unix_ms());
 }
 
 /// Schemes our in-browser MP3 player handles. Excludes `blob:` / `data:` (which
@@ -282,6 +485,11 @@ pub fn render_player_html(spec: &Mp3PlayerSpec) -> RenderedPlayer {
         .map(crate::downloads::format_bytes)
         .unwrap_or_default();
 
+    let resume_secs = spec
+        .resume_secs
+        .filter(|s| s.is_finite() && *s >= MIN_SAVE_SECS && *s <= MAX_SAVE_SECS)
+        .map(|s| (s * 100.0).round() / 100.0);
+
     let payload = serde_json::json!({
         "audioUrl": spec.audio_url,
         "title": title,
@@ -290,7 +498,9 @@ pub fn render_player_html(spec: &Mp3PlayerSpec) -> RenderedPlayer {
         "autoplay": spec.autoplay,
         "downloadable": spec.downloadable,
         "downloadPrefix": DOWNLOAD_CONSOLE_PREFIX,
+        "positionPrefix": POSITION_CONSOLE_PREFIX,
         "downloadToken": download_token,
+        "resumeSecs": resume_secs,
     });
     let safe_json = escape_json_for_script(&payload.to_string());
     let escaped_title = escape_html(&title);
@@ -935,6 +1145,64 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
     var showRemaining = false;
     var dragging = false;
     var lastVolume = 1;
+    var didRestore = false;
+    var readyToSave = false;
+    var pendingResume = (typeof data.resumeSecs === 'number' && isFinite(data.resumeSecs) && data.resumeSecs > 0)
+      ? data.resumeSecs
+      : 0;
+    var lastSavedPos = -1;
+    var lastSavedAt = 0;
+
+    function nearTrackEnd(cur, dur) {
+      return isFinite(dur) && dur > 0 && (dur - cur) <= Math.min(2, dur * 0.05);
+    }
+
+    function reportPosition(force, clear) {
+      if (!readyToSave || !data.positionPrefix || !data.downloadToken) return;
+      var cur = isFinite(audio.currentTime) ? audio.currentTime : 0;
+      var dur = isFinite(audio.duration) ? audio.duration : 0;
+      var val = (clear || nearTrackEnd(cur, dur) || cur < 0.25)
+        ? 0
+        : Math.round(cur * 100) / 100;
+      var now = Date.now();
+      if (!force && (now - lastSavedAt) < 2000) return;
+      if (!force && Math.abs(val - lastSavedPos) < 0.5) return;
+      if (val === lastSavedPos && !clear) return;
+      lastSavedPos = val;
+      lastSavedAt = now;
+      console.log(data.positionPrefix + data.downloadToken + ':' + val.toFixed(2));
+    }
+
+    function startAutoplay() {
+      if (!data.autoplay || document.hidden) return;
+      var p = audio.play();
+      if (p && p.catch) {
+        p.catch(function () {
+          syncPlayIcon();
+          setStatus('Ready', false);
+        });
+      }
+    }
+
+    function applyResume() {
+      if (didRestore) return;
+      didRestore = true;
+      var hadPending = pendingResume > 0;
+      if (hadPending) {
+        var dur = audio.duration;
+        if (!isFinite(dur) || dur <= 0 || !nearTrackEnd(pendingResume, dur)) {
+          try { audio.currentTime = pendingResume; } catch (e) {}
+          lastSavedPos = Math.round(pendingResume * 100) / 100;
+        } else {
+          pendingResume = 0;
+        }
+      }
+      readyToSave = true;
+      syncProgress();
+      if (hadPending) {
+        startAutoplay();
+      }
+    }
 
     titleEl.textContent = data.title || 'Audio';
     if (data.source) {
@@ -1002,6 +1270,9 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
     function seekToFraction(frac) {
       var dur = audio.duration;
       if (!isFinite(dur) || dur <= 0) return;
+      pendingResume = 0;
+      didRestore = true;
+      readyToSave = true;
       audio.currentTime = Math.max(0, Math.min(dur, frac * dur));
       syncProgress();
     }
@@ -1012,6 +1283,9 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
       if (isFinite(dur) && dur > 0) {
         target = Math.min(dur, target);
       }
+      pendingResume = 0;
+      didRestore = true;
+      readyToSave = true;
       audio.currentTime = Math.max(0, target);
       syncProgress();
     }
@@ -1089,6 +1363,10 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
     retryBtn.addEventListener('click', function () {
       errorBox.classList.remove('visible');
       setStatus('Loading…', false);
+      if (isFinite(audio.currentTime) && audio.currentTime >= 0.25) {
+        pendingResume = audio.currentTime;
+        didRestore = false;
+      }
       audio.src = data.audioUrl;
       audio.load();
       togglePlay();
@@ -1161,10 +1439,29 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
 
     audio.addEventListener('loadedmetadata', function () {
       errorBox.classList.remove('visible');
-      syncProgress();
+      applyResume();
       if (audio.paused) setStatus('Ready', false);
     });
-    audio.addEventListener('timeupdate', syncProgress);
+    audio.addEventListener('canplay', function () {
+      if (pendingResume > 0) {
+        var dur = audio.duration;
+        if ((audio.currentTime || 0) < 0.25 && (!isFinite(dur) || dur <= 0 || !nearTrackEnd(pendingResume, dur))) {
+          try { audio.currentTime = pendingResume; } catch (e) {}
+          syncProgress();
+        }
+        pendingResume = 0;
+      }
+    });
+    audio.addEventListener('timeupdate', function () {
+      syncProgress();
+      reportPosition(false, false);
+    });
+    audio.addEventListener('seeked', function () {
+      pendingResume = 0;
+      readyToSave = true;
+      syncProgress();
+      reportPosition(true, false);
+    });
     audio.addEventListener('progress', syncProgress);
     audio.addEventListener('durationchange', syncProgress);
     audio.addEventListener('play', function () { syncPlayIcon(); setStatus('Playing', true); });
@@ -1172,9 +1469,23 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
     audio.addEventListener('waiting', function () { setStatus('Buffering…', false); });
     audio.addEventListener('pause', function () {
       syncPlayIcon();
-      if (!audio.ended) setStatus('Paused', false);
+      if (!audio.ended) {
+        setStatus('Paused', false);
+        reportPosition(true, false);
+      }
     });
-    audio.addEventListener('ended', function () { syncPlayIcon(); setStatus('Ended', false); });
+    audio.addEventListener('ended', function () {
+      pendingResume = 0;
+      readyToSave = true;
+      syncPlayIcon();
+      setStatus('Ended', false);
+      reportPosition(true, true);
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) reportPosition(true, false);
+    });
+    window.addEventListener('pagehide', function () { reportPosition(true, false); });
+    window.addEventListener('beforeunload', function () { reportPosition(true, false); });
     audio.addEventListener('volumechange', syncVolume);
     audio.addEventListener('error', function () {
       showError('Could not stream this MP3. You can retry or download the file.');
@@ -1192,6 +1503,9 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
         navigator.mediaSession.setActionHandler('seekforward', function () { seekBy(15); });
         navigator.mediaSession.setActionHandler('seekto', function (d) {
           if (d && isFinite(d.seekTime)) {
+            pendingResume = 0;
+            didRestore = true;
+            readyToSave = true;
             audio.currentTime = d.seekTime;
             syncProgress();
           }
@@ -1202,14 +1516,11 @@ const PLAYER_TEMPLATE: &str = r#"<!doctype html>
     audio.src = data.audioUrl;
     syncPlayIcon();
     syncVolume();
-    if (data.autoplay && !document.hidden) {
-      var p = audio.play();
-      if (p && p.catch) {
-        p.catch(function () {
-          syncPlayIcon();
-          setStatus('Ready', false);
-        });
-      }
+    if (audio.readyState >= 1) {
+      applyResume();
+    }
+    if (pendingResume <= 0) {
+      startAutoplay();
     }
   })();
   </script>
@@ -1343,14 +1654,67 @@ mod tests {
             total_bytes: Some(12 * 1024 * 1024),
             autoplay: true,
             downloadable: true,
+            resume_secs: Some(42.5),
         };
         let rendered = render_player_html(&spec);
         assert!(!rendered.html.contains("<img src=x"));
         assert!(!rendered.html.contains("</script><script>alert(1)"));
         assert!(rendered.html.contains("&lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;.mp3"));
         assert!(rendered.html.contains("\\u003c/script\\u003e"));
+        assert!(rendered.html.contains("\"resumeSecs\":42.5"));
         assert!(rendered.csp.contains("script-src 'nonce-"));
         assert_eq!(rendered.download_token.len(), 32);
+    }
+
+    #[test]
+    fn position_key_strips_fragment_and_volatile_auth_params() {
+        assert_eq!(
+            position_key("https://cdn.example.com/ep1.mp3?token=abc&expires=999#t=10"),
+            "https://cdn.example.com/ep1.mp3"
+        );
+        assert_eq!(
+            position_key("https://cdn.example.com/stream.mp3?id=42&X-Amz-Signature=deadbeef"),
+            "https://cdn.example.com/stream.mp3?id=42"
+        );
+        assert_eq!(
+            position_key("file:///home/joshua/audio.mp3#frag"),
+            "file:///home/joshua/audio.mp3"
+        );
+    }
+
+    #[test]
+    fn parse_position_message_validates_token_and_seconds() {
+        assert_eq!(parse_position_message("abc123:42.50"), Some(("abc123", 42.5)));
+        assert_eq!(parse_position_message("abc123:0.00"), Some(("abc123", 0.0)));
+        assert_eq!(parse_position_message(":12.0"), None);
+        assert_eq!(parse_position_message("abc123:-5"), None);
+        assert_eq!(parse_position_message("abc123:NaN"), None);
+        assert_eq!(parse_position_message("abc123:inf"), None);
+        assert_eq!(parse_position_message("no-colon"), None);
+    }
+
+    #[test]
+    fn positions_persist_across_reloads_and_clear_at_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "sola-mp3-pos-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("mp3-positions.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let url1 = "https://cdn.example.com/ep1.mp3?token=first";
+        let url1_resigned = "https://cdn.example.com/ep1.mp3?token=second";
+        assert_eq!(load_position_from(&path, url1), None);
+
+        save_position_to(&path, url1, 123.456, 1_000);
+        assert_eq!(load_position_from(&path, url1), Some(123.46));
+        assert_eq!(load_position_from(&path, url1_resigned), Some(123.46));
+
+        // Clearing (0 / finished) removes the entry cleanly.
+        save_position_to(&path, url1_resigned, 0.0, 2_000);
+        assert_eq!(load_position_from(&path, url1), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

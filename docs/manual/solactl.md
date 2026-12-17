@@ -105,7 +105,8 @@ misspelt command reports `<name> is not running`.
 | `SOLA_BUS_PATH` | `emit`, `background` | Bus socket. Default `$XDG_RUNTIME_DIR/sola-bus` |
 | `XDG_RUNTIME_DIR` | call commands, `mcp`, `emit`, `background` | Directory of the default sockets. When it is unset or empty (an SSH login on Oath sets none): `/run/user/<uid>` if that directory exists, else `/tmp` |
 | `SOLA_BOT` | `compositor`, `browser`, `mcp` | `1`, `true`, `TRUE`, or `yes` turns on the [bot rules](#bot-rules) |
-| `SOLA_PANE_ID` | `projects whoami`, `projects session.new` | Default `--pane` and `--parent`. Projects sets it in each session |
+| `SOLA_PANE_ID` | `projects whoami`, `projects session.new`, `browser tab.open`, `browser open`, `open` | Default `--pane` and `--parent` for Projects, and fallback caller `--opener` (`sola-projects/$SOLA_PANE_ID`) for Browser opens. Projects sets it in each session |
+| `SOLA_TAB_KEY` | `browser tab.open`, `browser open`, `open` | Caller tab key (`<app_id>/<tab_id>`) used as default `--opener` so new browser windows open on the caller's desktop workspace. Terminal sets it in each tab |
 | `SOLA_WS_PATH` | `projects whoami` | Default `--path`. Projects sets it in each pane to the session's checkout path |
 | `HOME` | path arguments, `open`, `logs` | `~` expansion; default location of `chrome.sock` and, on Oath, of the logs |
 | `SOLA_LOG_DIR` | `logs` | Log directory. Default `$XDG_STATE_HOME/sola` on Oath (`~/.local/state/sola` when that is unset or not absolute), else `/opt/sola/log` |
@@ -226,6 +227,10 @@ Other arguments are sent as typed.
 - `projects session.new` without `--parent` sends `$SOLA_PANE_ID`. The new
   window opens on the parent's workspace, not the one showing.
 - `design canvas.new` without `--path` sends your working directory.
+- `browser tab.open` and `browser open` without `--opener` send
+  `$SOLA_TAB_KEY` (set by Terminal) or `sola-projects/$SOLA_PANE_ID` (set
+  by Projects). The new window opens on the caller's desktop workspace and
+  runs that workspace's browser profile.
 
 ### Bot rules
 
@@ -790,7 +795,7 @@ pages the human uses.
 ```text
 solactl browser                         # list methods
 solactl browser tabs
-solactl browser tab.open --url https://example.com [--select]
+solactl browser tab.open --url https://example.com [--select] [--offscreen] [--workspace WS] [--opener KEY]
 solactl browser tab.focus --tab 3
 solactl browser tab.close [--tab 3]
 solactl browser goto --url https://example.com/path [--tab 3] [--select]
@@ -819,6 +824,9 @@ solactl browser screenshot [--tab 3] [-o PATH]
 |---|---|---|
 | `-u` | `--url` | `tab.open`, `goto` |
 | `-s` | `--select` | `tab.open`, `goto` |
+| `-O` | `--offscreen` | `tab.open` |
+| `-w` | `--workspace` | `tab.open` |
+| | `--opener` | `tab.open` |
 | `-t` | `--tab` | every method that takes a tab |
 | `-c` | `--chord` | `key` |
 | `-q` | `--text` | `find.page`, `find`, `wait` |
@@ -846,16 +854,25 @@ both `--x` and `--y` (`--text` with `--x`/`--y` is refused); `fill` needs
 More than one match fails with `<n> tabs match …; pass an id`. Without
 it, page methods use the focused tab, except `click`, `hover`, `type`,
 `fill`, `get`, and `select`, which use the tab of the last page call.
-`tab.open` opens the page in its own window behind the shown one in the
-focused zone, and does **not** focus it unless you pass `--select`;
-`goto` does not focus either. `tab.focus` and `--select` show the page's
-window and focus it. Closing the last tab opens a blank page
-(`about:blank`) in its place, so one page is always open.
+`tab.open` opens the page in its own window on the caller's desktop
+workspace (from `--opener`, auto-filled from `$SOLA_TAB_KEY` or
+`sola-projects/$SOLA_PANE_ID`, or an explicit `--workspace` by id, name,
+or 1-based number), running that workspace's browser profile, behind the
+shown window in its zone, and does **not** focus it unless you pass
+`--select`. Pass `--offscreen` (`-O`, exclusive with `--select`) to open a
+windowless Chromium page off the human's screen under that workspace's
+profile: no window or bar row appears, it is excluded from session restore
+and ⌘⇧T, and every page method (`wait`, `snapshot`, `click`, `fill`,
+`screenshot`, …) works on it by `--tab`. `goto` does not focus either.
+`tab.focus` and `goto --select` show the page's window and focus it (and
+promote an offscreen tab to a visible window on its workspace). Closing
+the last visible tab opens a blank page (`about:blank`) in its place;
+closing an offscreen tab does not.
 
 `tabs` replies `{"tabs", "active"}`; each tab has `id`, `url`, `title`,
-`active`, `loading`, and `profile`. `tab.open` replies
-`{"id", "selected"}`, `tab.focus` `{"id"}`, and `tab.close`
-`{"ok": true}`.
+`active`, `loading`, `profile`, and `offscreen`. `tab.open` replies
+`{"id", "selected", "offscreen", "profile", "workspace"}`, `tab.focus`
+`{"id"}`, and `tab.close` `{"ok": true}`.
 
 Deadlines: `snapshot`, `goto`, `click`, `hover`, `key`, `scroll`, `type`,
 `fill`, `get`, `links`, `select`, and `screenshot` 15 s; `wait` 32 s, or
@@ -1204,9 +1221,13 @@ claude mcp add sola -- solactl mcp
 - A reply with a `path` to a PNG or JPEG (screenshots) also returns the
   image inline, up to 3,700,000 bytes; larger ones return the path and a
   note.
-- The deadline, the Projects and Design context, and the Browser's bot
-  rules are the same as for `solactl`. A Design page call without `canvas`
-  goes to the canvas this server last opened or made.
+- The deadline, the Projects, Design, and Browser context (caller
+  workspace `opener`), and the Browser's bot rules are the same as for
+  `solactl`. A Design page call without `canvas` goes to the canvas this
+  server last opened or made, and a Browser page call without `tab` goes
+  to the tab this server last opened (`browser_tab_open`), so agents stay
+  on their own tabs (prefer `offscreen: true` unless the human asks to
+  see the page).
 - The compositor's bot refusals are part of `solactl compositor`, not of
   the methods, so with `SOLA_BOT=1` the compositor tools still work.
   `compositor_input_key` wants `chord` as an object (see

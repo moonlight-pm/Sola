@@ -225,10 +225,54 @@ impl Stacks {
         opener: Option<u32>,
         now: Instant,
     ) -> Placed {
+        self.place_in(window_id, app_id, key, floats, returning, kin, opener, None, now)
+    }
+
+    /// [`Self::place_near`] targeted at workspace `workspace_id` when the
+    /// window has no remembered place (even if that workspace has no windows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_on_workspace(
+        &mut self,
+        window_id: u32,
+        app_id: &str,
+        key: &str,
+        floats: bool,
+        returning: bool,
+        kin: &[u32],
+        workspace_id: &str,
+        now: Instant,
+    ) -> Placed {
+        let desk = self.desk_by_id(workspace_id);
+        self.place_in(window_id, app_id, key, floats, returning, kin, None, desk, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_in(
+        &mut self,
+        window_id: u32,
+        app_id: &str,
+        key: &str,
+        floats: bool,
+        returning: bool,
+        kin: &[u32],
+        opener: Option<u32>,
+        workspace_desk: Option<usize>,
+        now: Instant,
+    ) -> Placed {
         // Placed again (its tab's place came up): still pinned.
         let was_pinned = self.pinned.remove(&window_id);
         self.take(window_id);
-        let placed = self.place_tab(window_id, app_id, key, floats, returning, kin, opener, now);
+        let placed = self.place_tab(
+            window_id,
+            app_id,
+            key,
+            floats,
+            returning,
+            kin,
+            opener,
+            workspace_desk,
+            now,
+        );
         if was_pinned {
             self.pinned.insert(window_id);
             self.spread(window_id);
@@ -252,6 +296,7 @@ impl Stacks {
         returning: bool,
         kin: &[u32],
         opener: Option<u32>,
+        workspace_desk: Option<usize>,
         now: Instant,
     ) -> Placed {
         let tab = |zone| Tab {
@@ -285,7 +330,10 @@ impl Stacks {
         }
         let (d, from) = match opener.and_then(|o| Some((self.desk_of(o)?, o))) {
             Some((d, o)) => (d, Some(o)),
-            None => (self.showing, self.focused),
+            None => match workspace_desk.filter(|&d| d < self.desks.len()) {
+                Some(d) => (d, None),
+                None => (self.showing, self.focused),
+            },
         };
         let (zone, mut at, opener) = self.landing_on(d, from, app_id, floats);
         let kept = self.kept_as(app_id);

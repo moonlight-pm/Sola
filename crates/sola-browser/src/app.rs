@@ -272,6 +272,21 @@ pub struct App<E: Engine> {
     /// The workspace each page window is on (sola-river id → workspace id,
     /// from the shell's `WindowPlace`).
     window_ws: HashMap<u32, String>,
+    /// Desktop workspaces in order (from `Topic::Workspaces`).
+    workspaces: Vec<sola_bus::topics::Workspace>,
+    /// Any window's bus tab key (`<app_id>/<tab_id>`) → its workspace id.
+    tab_ws: HashMap<String, String>,
+    /// sola-river window id → bus tab key (to clear `tab_ws` on retract).
+    window_tab: HashMap<u32, String>,
+    /// Opener key (`<app_id>/<tab_id>` or `workspace:<ws_id>`) to announce
+    /// when a newly opened page's window is created in `sync_windows`.
+    pub(crate) pending_openers: HashMap<TabId, String>,
+    /// Windowless agent tabs (`tab.open --offscreen`): live in CEF, no
+    /// Wayland window, excluded from `session.json` and ⌘⇧T.
+    pub(crate) offscreen_tabs: HashSet<TabId>,
+    /// Remembered opener key for an offscreen tab, used if `tab.focus`
+    /// promotes it to a visible window later.
+    pub(crate) offscreen_openers: HashMap<TabId, String>,
     /// Active-tab id (worker is the sole writer after startup).
     /// Chrome keeps `cached_active` for optimistic paint.
     pub active_handle: Arc<AtomicU64>,
@@ -428,6 +443,12 @@ impl<E: Engine> App<E> {
             cmd_tx,
             tabs_handle,
             window_ws: HashMap::new(),
+            workspaces: Vec::new(),
+            tab_ws: HashMap::new(),
+            window_tab: HashMap::new(),
+            pending_openers: HashMap::new(),
+            offscreen_tabs: HashSet::new(),
+            offscreen_openers: HashMap::new(),
             active_handle,
             cached_tabs: Vec::new(),
             cached_active: TabId(u64::MAX),
@@ -546,7 +567,10 @@ impl<E: Engine> App<E> {
             return Task::none();
         }
         if let Some(id) = tab_showing_url(
-            self.cached_tabs.iter().map(|t| (t.id, t.url.as_str())),
+            self.cached_tabs
+                .iter()
+                .filter(|t| !self.offscreen_tabs.contains(&t.id))
+                .map(|t| (t.id, t.url.as_str())),
             &url,
         ) {
             let leaving = self.cached_active;
@@ -566,7 +590,10 @@ impl<E: Engine> App<E> {
 
     /// Drop an unused `about:blank` we just left. Not pushed onto ⌘⇧T.
     fn discard_scratch_tab(&mut self, id: TabId) {
-        if id == self.cached_active || self.cached_tabs.len() <= 1 {
+        if id == self.cached_active
+            || self.cached_tabs.len() <= 1
+            || self.offscreen_tabs.contains(&id)
+        {
             return;
         }
         let scratch = self
@@ -787,14 +814,18 @@ impl<E: Engine> App<E> {
         let bus_up = sola_kit::app::bus().lock().is_ok_and(|b| b.is_connected());
         let replaying = !self.replayed && bus_up;
         for id in &ids {
-            if !self.windows.has(*id) && !self.webapps.holds(*id, replaying) {
+            if !self.windows.has(*id)
+                && !self.offscreen_tabs.contains(id)
+                && !self.webapps.holds(*id, replaying)
+            {
                 let page_id = self.page_id(*id);
                 let background = *id != self.cached_active;
                 // A web app's page opens as the app.
                 let app_id = self.window_app_id(*id);
+                let opener = self.pending_openers.remove(id);
                 tasks.push(
                     self.windows
-                        .open(&app_id, *id, &page_id, background)
+                        .open(&app_id, *id, &page_id, opener.as_deref(), background)
                         .map(Msg::PageWindowUp),
                 );
             }
@@ -811,7 +842,10 @@ impl<E: Engine> App<E> {
         self.sync_app_sites();
         if self.cached_active != self.shown_active {
             self.shown_active = self.cached_active;
-            if !std::mem::take(&mut self.focus_switch) {
+            if !std::mem::take(&mut self.focus_switch)
+                && self.cached_active.0 != u64::MAX
+                && !self.offscreen_tabs.contains(&self.cached_active)
+            {
                 self.windows.show(self.cached_active);
             }
         }
@@ -1165,20 +1199,25 @@ impl<E: Engine> App<E> {
             }
             Msg::CloseTab(id) => {
                 // A window per page: closing the last page quits (the
-                // session keeps it, as quitting does).
+                // session keeps it, as quitting does). When offscreen agent
+                // tabs are live, closing the last visible window leaves the
+                // process up so those tabs keep running.
                 if self.cached_tabs.len() <= 1 {
                     self.persist_session();
                     sola_kit::close_app(self.app_id);
                     return iced::exit();
                 }
-                // A web app's window is not a browser tab to reopen.
-                if self.webapps.tabs.remove(&id).is_none() {
+                let was_offscreen = self.offscreen_tabs.remove(&id);
+                self.pending_openers.remove(&id);
+                self.offscreen_openers.remove(&id);
+                // A web app's window or an offscreen tab is not a browser tab to reopen.
+                if self.webapps.tabs.remove(&id).is_none() && !was_offscreen {
                     self.remember_closed(id);
                 }
                 self.webapps.favicons.remove(&id);
                 self.forget_page_icon(id);
                 self.forget_videos(id);
-                // If closing the active tab, pick a new active tab
+                // If closing the active tab, pick a new active visible tab
                 // first so the engine never sees `active` pointing
                 // at a closed tab.
                 let was_active = self.cached_active == id;
@@ -1188,6 +1227,10 @@ impl<E: Engine> App<E> {
                         // closed window's zone; focus moves the active tab.
                         self.focus_switch = true;
                         self.switch_active_tab(new_active);
+                    } else {
+                        self.cached_active = TabId(u64::MAX);
+                        self.shown_active = TabId(u64::MAX);
+                        self.active_handle.store(u64::MAX, Ordering::Relaxed);
                     }
                 }
                 self.slot().forget_tab(id);
@@ -1288,6 +1331,7 @@ impl<E: Engine> App<E> {
                 if candidate.0 != u64::MAX
                     && self.cached_tabs.iter().any(|t| t.id == candidate)
                     && !self.closed_tabs.contains(&candidate)
+                    && !self.offscreen_tabs.contains(&candidate)
                 {
                     self.cached_active = candidate;
                 }
@@ -1661,6 +1705,42 @@ impl<E: Engine> App<E> {
         self.mint_tab(url, activate, false, &profile)
     }
 
+    /// Open a new tab under an explicit `profile`, optionally anchored to an
+    /// `opener` (`<app_id>/<tab_id>` or `workspace:<ws_id>`) and/or `offscreen`
+    /// (windowless, excluded from session persistence).
+    pub(crate) fn open_tab_with(
+        &mut self,
+        url: String,
+        activate: bool,
+        profile: &str,
+        opener: Option<String>,
+        offscreen: bool,
+    ) -> TabId {
+        let id = self.mint_tab_opts(url, activate && !offscreen, false, profile, offscreen);
+        if offscreen {
+            self.offscreen_tabs.insert(id);
+            if let Some(op) = opener {
+                self.offscreen_openers.insert(id, op);
+            }
+        } else if let Some(op) = opener {
+            self.pending_openers.insert(id, op);
+        }
+        id
+    }
+
+    /// Promote an offscreen tab to a real window (preserving its remembered
+    /// opener/workspace for `sync_windows`). Returns true if it was offscreen.
+    pub(crate) fn promote_offscreen_tab(&mut self, id: TabId) -> bool {
+        if self.offscreen_tabs.remove(&id) {
+            if let Some(op) = self.offscreen_openers.remove(&id) {
+                self.pending_openers.insert(id, op);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// ⌘-click or `target=_blank`: next to the current tab in the page
     /// list, under its opener's profile.
     pub fn open_tab_beside(&mut self, url: String, activate: bool, profile: &str) -> TabId {
@@ -1668,6 +1748,17 @@ impl<E: Engine> App<E> {
     }
 
     fn mint_tab(&mut self, url: String, activate: bool, beside: bool, profile: &str) -> TabId {
+        self.mint_tab_opts(url, activate, beside, profile, false)
+    }
+
+    fn mint_tab_opts(
+        &mut self,
+        url: String,
+        activate: bool,
+        beside: bool,
+        profile: &str,
+        offscreen: bool,
+    ) -> TabId {
         let url = crate::util::normalize_url(&url);
         let id = self.engine.alloc_tab_id();
         let title = if url == BLANK_URL {
@@ -1685,15 +1776,17 @@ impl<E: Engine> App<E> {
         } else {
             self.cached_tabs.push(info);
         }
-        if !activate {
+        if !activate && !offscreen {
             // Background open (e.g. cmd-click): allow one park prime frame.
             self.slot().need_park_prime.lock().unwrap().insert(id.0);
         }
         self.open_in(profile, id, url, title);
-        if activate {
+        if activate && !offscreen {
             self.switch_active_tab(id);
         }
-        self.persist_session();
+        if !offscreen {
+            self.persist_session();
+        }
         id
     }
 
@@ -1768,16 +1861,16 @@ impl<E: Engine> App<E> {
 
     pub fn pick_new_active_after_close(&self, closing: TabId) -> Option<TabId> {
         let idx = self.cached_tabs.iter().position(|t| t.id == closing)?;
-        // Prefer the right neighbour (like every desktop browser);
-        // fall back to the left if closing was last.
-        self.cached_tabs
-            .get(idx + 1)
+        // Prefer the right visible neighbour (like every desktop browser);
+        // fall back to the left visible neighbour if closing was last.
+        self.cached_tabs[idx + 1..]
+            .iter()
+            .find(|t| !self.offscreen_tabs.contains(&t.id))
             .or_else(|| {
-                if idx == 0 {
-                    None
-                } else {
-                    self.cached_tabs.get(idx - 1)
-                }
+                self.cached_tabs[..idx]
+                    .iter()
+                    .rev()
+                    .find(|t| !self.offscreen_tabs.contains(&t.id))
             })
             .map(|t| t.id)
     }
@@ -2599,11 +2692,13 @@ impl<E: Engine> App<E> {
 
     /// The page that asked comes forward, the panel over it.
     fn show_file_dialog(&mut self, ask: crate::file_dialog::Ipc) {
+        let tid = TabId(ask.tab_id);
         if ask.tab_id != 0
             && self.cached_active.0 != ask.tab_id
-            && self.cached_tabs.iter().any(|t| t.id.0 == ask.tab_id)
+            && !self.offscreen_tabs.contains(&tid)
+            && self.cached_tabs.iter().any(|t| t.id == tid)
         {
-            self.switch_active_tab(TabId(ask.tab_id));
+            self.switch_active_tab(tid);
         }
         let picker = crate::file_dialog::picker(&ask, self.upload_dir.as_deref());
         crate::file_dialog::set_open(true);
@@ -2647,10 +2742,13 @@ impl<E: Engine> App<E> {
     fn show_js_dialog(&mut self, dlg: crate::js_dialog::Ipc) -> Task<Msg> {
         crate::js_dialog::set_kind(Some(dlg.kind));
         self.js_dialog_prompt = dlg.default_prompt.clone();
-        if dlg.tab_id != 0 && self.cached_active.0 != dlg.tab_id {
-            if self.cached_tabs.iter().any(|t| t.id.0 == dlg.tab_id) {
-                self.switch_active_tab(TabId(dlg.tab_id));
-            }
+        let tid = TabId(dlg.tab_id);
+        if dlg.tab_id != 0
+            && self.cached_active.0 != dlg.tab_id
+            && !self.offscreen_tabs.contains(&tid)
+            && self.cached_tabs.iter().any(|t| t.id == tid)
+        {
+            self.switch_active_tab(tid);
         }
         let prompt = dlg.kind == crate::js_dialog::Kind::Prompt;
         self.pending_js_dialog = Some(dlg);
@@ -2867,10 +2965,13 @@ impl<E: Engine> App<E> {
         crate::http_auth::set_open(true);
         self.http_auth_user = dlg.username.clone();
         self.http_auth_pass.clear();
-        if dlg.tab_id != 0 && self.cached_active.0 != dlg.tab_id {
-            if self.cached_tabs.iter().any(|t| t.id.0 == dlg.tab_id) {
-                self.switch_active_tab(TabId(dlg.tab_id));
-            }
+        let tid = TabId(dlg.tab_id);
+        if dlg.tab_id != 0
+            && self.cached_active.0 != dlg.tab_id
+            && !self.offscreen_tabs.contains(&tid)
+            && self.cached_tabs.iter().any(|t| t.id == tid)
+        {
+            self.switch_active_tab(tid);
         }
         self.pending_http_auth = Some(dlg);
         if self.http_auth_user.is_empty() {

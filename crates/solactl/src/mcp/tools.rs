@@ -36,6 +36,34 @@ const DESIGN_PAGE_CALLS: &[&str] = &[
     "inspect",
 ];
 
+/// The browser tab this agent last opened (`browser_tab_open`). One MCP server
+/// runs per agent, so its page calls stay on its own tab (including offscreen
+/// tabs) instead of disturbing whatever the human is viewing.
+static BROWSER_TAB: Mutex<Option<u64>> = Mutex::new(None);
+/// Browser calls that act on one tab (they take `tab`).
+const BROWSER_PAGE_CALLS: &[&str] = &[
+    "tab.close",
+    "goto",
+    "back",
+    "forward",
+    "reload",
+    "stop",
+    "find.page",
+    "snapshot",
+    "find",
+    "click",
+    "hover",
+    "key",
+    "scroll",
+    "type",
+    "fill",
+    "get",
+    "links",
+    "select",
+    "wait",
+    "screenshot",
+];
+
 /// One live method as a tool.
 #[derive(Debug, Clone)]
 pub struct Tool {
@@ -128,17 +156,31 @@ pub fn call(t: &Tool, arguments: Option<&Value>) -> Value {
         let mine = DESIGN_CANVAS.lock().ok().and_then(|c| c.clone());
         default_canvas(&t.spec.name, &mut params, mine);
     }
+    if t.owner == "browser" {
+        dynamic::inject_browser_context(&t.spec.name, &mut params);
+        let mine = BROWSER_TAB.lock().ok().and_then(|id| *id);
+        default_browser_tab(&t.spec.name, &mut params, mine);
+    }
     if t.spec.name == sola_open::OPEN_METHOD {
         dynamic::resolve_open_target(&mut params);
     }
     if let Err(e) = dynamic::apply_bot_policy(&t.owner, &t.spec.name, &params) {
         return error_result(&e);
     }
+    let closed_tab = (t.owner == "browser" && t.spec.name == "tab.close")
+        .then(|| tab_id_param(&params))
+        .flatten();
     let timeout = Duration::from_secs(dynamic::invoke_timeout_secs(&t.spec, &params));
     match sola_call::invoke(&t.owner, &t.spec.name, params, timeout) {
         Ok(data) => {
             if t.owner == "design" && matches!(t.spec.name.as_str(), "open" | "canvas.new") {
                 remember_canvas(&data);
+            }
+            if t.owner == "browser" && t.spec.name == "tab.open" {
+                remember_browser_tab(&data);
+            }
+            if let Some(id) = closed_tab {
+                forget_browser_tab(id);
             }
             ok_result(&data)
         }
@@ -167,6 +209,39 @@ fn remember_canvas(data: &Value) {
     if let (Some(path), Ok(mut mine)) = (path, DESIGN_CANVAS.lock()) {
         *mine = Some(path.to_string());
     }
+}
+
+/// A browser page call without `tab` goes to this agent's last opened tab.
+fn default_browser_tab(method: &str, params: &mut Value, mine: Option<u64>) {
+    let (Some(map), Some(id)) = (params.as_object_mut(), mine) else {
+        return;
+    };
+    if BROWSER_PAGE_CALLS.contains(&method) && !map.contains_key("tab") {
+        map.insert("tab".into(), Value::String(id.to_string()));
+    }
+}
+
+/// Keep the tab id a `browser tab.open` reply returns for this agent.
+fn remember_browser_tab(data: &Value) {
+    let id = data.get("id").and_then(Value::as_u64);
+    if let (Some(id), Ok(mut mine)) = (id, BROWSER_TAB.lock()) {
+        *mine = Some(id);
+    }
+}
+
+fn forget_browser_tab(closed: u64) {
+    if let Ok(mut mine) = BROWSER_TAB.lock() {
+        if *mine == Some(closed) {
+            *mine = None;
+        }
+    }
+}
+
+fn tab_id_param(params: &Value) -> Option<u64> {
+    params.get("tab").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    })
 }
 
 /// Relative / `~` Path args resolve against this server's cwd (the agent's).
@@ -341,5 +416,28 @@ mod tests {
         let r = ok_result(&json!({"path": dir.join("a.pdf")}));
         assert_eq!(r["content"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn browser_page_calls_default_to_the_agents_tab() {
+        let mut p = json!({"interactive": true});
+        default_browser_tab("snapshot", &mut p, Some(42));
+        assert_eq!(p["tab"], "42");
+
+        let mut p = json!({"tab": "7"});
+        default_browser_tab("click", &mut p, Some(42));
+        assert_eq!(p["tab"], "7", "explicit tab wins");
+
+        let mut p = json!({});
+        default_browser_tab("tabs", &mut p, Some(42));
+        assert!(p.get("tab").is_none(), "not a page call");
+
+        let mut p = json!({"url": "https://example.com"});
+        default_browser_tab("tab.open", &mut p, Some(42));
+        assert!(p.get("tab").is_none(), "tab.open opens a new tab");
+
+        let mut p = json!({});
+        default_browser_tab("snapshot", &mut p, None);
+        assert!(p.get("tab").is_none(), "no agent tab yet");
     }
 }

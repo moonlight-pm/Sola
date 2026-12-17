@@ -15,18 +15,33 @@ pub const WAIT_DEFAULT_SECS: u64 = 30;
 
 pub fn methods() -> Vec<MethodSpec> {
     vec![
-        method("tabs", "List tabs (id, url, title, active)", &[]),
+        method("tabs", "List tabs (id, url, title, active, offscreen)", &[]),
         method(
             "tab.open",
-            "Open a tab in its own window, behind (unless --select)",
+            "Open a tab (pass --offscreen for no window; otherwise a window on your workspace, behind unless --select)",
             &[
                 req_s("url", Some('u'), "URL to load"),
-                flag("select", 's', "Show and focus the new tab (default: behind)"),
+                flag("select", 's', "Show and focus the new tab (exclusive with --offscreen)"),
+                flag(
+                    "offscreen",
+                    'O',
+                    "Open offscreen with no window (recommended for agents unless the user wants to see the page)",
+                ),
+                opt_s(
+                    "workspace",
+                    Some('w'),
+                    "Desktop workspace id, name, or 1-based number (default: caller's workspace)",
+                ),
+                opt_s(
+                    "opener",
+                    None,
+                    "Caller tab key (default: $SOLA_TAB_KEY or sola-projects/$SOLA_PANE_ID)",
+                ),
             ],
         ),
         method(
             "tab.close",
-            "Close a tab (never drops the last tab)",
+            "Close a tab (never drops the last visible tab)",
             &[opt_s(
                 "tab",
                 Some('t'),
@@ -35,7 +50,7 @@ pub fn methods() -> Vec<MethodSpec> {
         ),
         method(
             "tab.focus",
-            "Show a tab's window and focus it (the only seat steal besides --select)",
+            "Show a tab's window and focus it (materializes an offscreen tab; the only seat steal besides --select)",
             &[req_s("tab", Some('t'), "Tab id, url, or title")],
         ),
         method_ms(
@@ -362,6 +377,11 @@ mod tests {
         let select = open.args.iter().find(|a| a.name == "select").unwrap();
         assert!(matches!(select.ty, ArgType::Bool));
         assert!(!select.required);
+        let offscreen = open.args.iter().find(|a| a.name == "offscreen").unwrap();
+        assert!(matches!(offscreen.ty, ArgType::Bool));
+        assert!(!offscreen.required);
+        assert!(open.args.iter().any(|a| a.name == "workspace"));
+        assert!(open.args.iter().any(|a| a.name == "opener"));
         let snap = methods.iter().find(|m| m.name == "snapshot").unwrap();
         assert_eq!(snap.timeout_ms, Some(SNAPSHOT_TIMEOUT_MS));
         assert!(snap.args.iter().any(|a| a.name == "interactive"));

@@ -1310,7 +1310,15 @@ impl App {
             }
         }
 
-        let backend = match pty::PtyBackend::spawn_or_attach(
+        let tab_key = self
+            .tabs
+            .tab_of_pane(pane_id)
+            .map(|t| format!("{APP_ID}/{t}"));
+        let env: Vec<(&str, &str)> = tab_key
+            .as_deref()
+            .map(|k| vec![("SOLA_TAB_KEY", k)])
+            .unwrap_or_default();
+        let backend = match pty::PtyBackend::spawn_or_attach_with_env(
             pane_id,
             &meta.tmux_session,
             cols,
@@ -1320,6 +1328,8 @@ impl App {
             cursor,
             emulator::notify_sender(),
             emulator::exit_sender(),
+            &env,
+            &[],
         ) {
             Ok(b) => b,
             Err(e) => {

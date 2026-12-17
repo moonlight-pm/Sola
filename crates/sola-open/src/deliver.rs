@@ -100,8 +100,25 @@ fn running(app_id: &str) -> Result<Running, CallError> {
     Ok(if seen { Running::Without } else { Running::No })
 }
 
+fn caller_opener_key() -> Option<String> {
+    if let Ok(key) = std::env::var("SOLA_TAB_KEY") {
+        if !key.is_empty() {
+            return Some(key);
+        }
+    }
+    if let Ok(pane) = std::env::var("SOLA_PANE_ID") {
+        if !pane.is_empty() {
+            return Some(format!("sola-projects/{pane}"));
+        }
+    }
+    None
+}
+
 fn invoke(owner: &str, target: &str) -> Result<(), OpenError> {
-    let params = serde_json::json!({ "target": target });
+    let mut params = serde_json::json!({ "target": target });
+    if let Some(opener) = caller_opener_key() {
+        params["opener"] = serde_json::Value::String(opener);
+    }
     match sola_call::invoke(owner, OPEN_METHOD, params, OPEN_TIMEOUT) {
         Ok(_) => {
             tracing::info!(%owner, %target, "opened");

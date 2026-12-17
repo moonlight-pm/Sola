@@ -59,19 +59,64 @@ impl<E: Engine> App<E> {
     pub(super) fn on_workspace_message(&mut self, msg: &Message) {
         match Topic::parse(msg) {
             Some(Topic::Workspaces(w)) => {
+                self.workspaces = w.workspaces.clone();
                 crate::profiles::adopt_workspaces(&w.workspaces, &w.showing);
             }
-            Some(Topic::WindowPlace(p)) => match p.workspace {
-                Some(ws) if msg.sticky => {
-                    self.window_ws.insert(p.window_id, ws);
-                }
-                _ => {
+            Some(Topic::WindowPlace(p)) => {
+                if msg.sticky {
+                    match &p.workspace {
+                        Some(ws) => {
+                            self.window_ws.insert(p.window_id, ws.clone());
+                        }
+                        None => {
+                            self.window_ws.remove(&p.window_id);
+                        }
+                    }
+                    let prev_tab = self.window_tab.get(&p.window_id).cloned();
+                    match p.tab {
+                        Some(tab) => {
+                            if let Some(old) = prev_tab.filter(|o| o != &tab) {
+                                self.tab_ws.remove(&old);
+                            }
+                            self.window_tab.insert(p.window_id, tab.clone());
+                            match p.workspace {
+                                Some(ws) => {
+                                    self.tab_ws.insert(tab, ws);
+                                }
+                                None => {
+                                    self.tab_ws.remove(&tab);
+                                }
+                            }
+                        }
+                        None => {
+                            if let Some(old) = self.window_tab.remove(&p.window_id) {
+                                self.tab_ws.remove(&old);
+                            }
+                        }
+                    }
+                } else {
                     self.window_ws.remove(&p.window_id);
+                    if let Some(old) = self.window_tab.remove(&p.window_id) {
+                        self.tab_ws.remove(&old);
+                    }
+                    if let Some(tab) = p.tab {
+                        self.tab_ws.remove(&tab);
+                    }
                 }
-            },
+            }
             _ => return,
         }
         self.rebind_pages();
+    }
+
+    /// Resolve a caller's target `(workspace_id, shell_opener_key)` from
+    /// optional explicit `--workspace` and/or auto-injected `--opener`.
+    pub(crate) fn resolve_caller_target(
+        &self,
+        workspace: Option<&str>,
+        opener: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        resolve_target_workspace(&self.workspaces, &self.tab_ws, workspace, opener)
     }
 
     /// Every page whose window is on a workspace with another profile
@@ -187,6 +232,9 @@ impl<E: Engine> App<E> {
         let tabs = self.page_snapshot();
         let mut by_profile: Vec<(String, Vec<TabInfo>)> = Vec::new();
         for t in &tabs {
+            if self.offscreen_tabs.contains(&t.id) {
+                continue;
+            }
             self.page_id(t.id);
             let profile = if t.profile.is_empty() {
                 crate::profiles::showing_profile()
@@ -289,4 +337,130 @@ pub fn count_by_profile(pages: &[(String, session::SessionTab)]) -> HashMap<Stri
         *out.entry(p.clone()).or_insert(0) += 1;
     }
     out
+}
+
+/// Pure resolver for caller workspace/opener targeting.
+///
+/// Returns `(target_workspace_id, shell_opener_key)`:
+/// - Explicit `workspace` matches by id, case-insensitive name, or 1-based index.
+///   When `opener` is already on that workspace it is kept so the new window
+///   opens right beside the caller; otherwise `workspace:<id>` targets the
+///   workspace directly (even if empty).
+/// - Without `workspace`, `opener` resolves its workspace from `tab_ws` (from
+///   `Topic::WindowPlace`) and passes `opener` straight through to the shell.
+pub(crate) fn resolve_target_workspace(
+    workspaces: &[sola_bus::topics::Workspace],
+    tab_ws: &HashMap<String, String>,
+    workspace: Option<&str>,
+    opener: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let opener = opener.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw_ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        let matched = find_workspace(workspaces, raw_ws).ok_or_else(|| {
+            if workspaces.is_empty() {
+                format!("unknown workspace {raw_ws}")
+            } else {
+                let names: Vec<String> = workspaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| format!("{}: {} ({})", i + 1, w.name, w.id))
+                    .collect();
+                format!("unknown workspace {raw_ws} (known: {})", names.join(", "))
+            }
+        })?;
+        let shell_opener = match opener {
+            Some(op) if tab_ws.get(op).map(String::as_str) == Some(matched.id.as_str()) => {
+                Some(op.to_string())
+            }
+            _ => Some(format!("workspace:{}", matched.id)),
+        };
+        return Ok((Some(matched.id.clone()), shell_opener));
+    }
+    if let Some(op) = opener {
+        let ws = tab_ws.get(op).cloned();
+        return Ok((ws, Some(op.to_string())));
+    }
+    Ok((None, None))
+}
+
+fn find_workspace<'a>(
+    workspaces: &'a [sola_bus::topics::Workspace],
+    query: &str,
+) -> Option<&'a sola_bus::topics::Workspace> {
+    if let Some(w) = workspaces.iter().find(|w| w.id == query) {
+        return Some(w);
+    }
+    if let Some(w) = workspaces
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(query))
+    {
+        return Some(w);
+    }
+    if let Ok(n) = query.parse::<usize>() {
+        if n >= 1 {
+            return workspaces.get(n - 1);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sola_bus::topics::Workspace;
+
+    fn sample_workspaces() -> Vec<Workspace> {
+        vec![
+            Workspace {
+                id: "main".into(),
+                name: "Main".into(),
+            },
+            Workspace {
+                id: "ws-2".into(),
+                name: "Work".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn resolves_opener_workspace_from_tab_ws() {
+        let ws = sample_workspaces();
+        let mut tab_ws = HashMap::new();
+        tab_ws.insert("sola-projects/ws-agent".into(), "ws-2".into());
+        let (target_ws, opener) =
+            resolve_target_workspace(&ws, &tab_ws, None, Some("sola-projects/ws-agent")).unwrap();
+        assert_eq!(target_ws.as_deref(), Some("ws-2"));
+        assert_eq!(opener.as_deref(), Some("sola-projects/ws-agent"));
+    }
+
+    #[test]
+    fn resolves_explicit_workspace_by_id_name_or_number() {
+        let ws = sample_workspaces();
+        let mut tab_ws = HashMap::new();
+        tab_ws.insert("sola-projects/ws-agent".into(), "ws-2".into());
+
+        // Matches by 1-based number; keeps opener when it's on the same workspace.
+        let (t, op) =
+            resolve_target_workspace(&ws, &tab_ws, Some("2"), Some("sola-projects/ws-agent"))
+                .unwrap();
+        assert_eq!(t.as_deref(), Some("ws-2"));
+        assert_eq!(op.as_deref(), Some("sola-projects/ws-agent"));
+
+        // Explicit workspace overrides an opener on another workspace.
+        let (t, op) =
+            resolve_target_workspace(&ws, &tab_ws, Some("main"), Some("sola-projects/ws-agent"))
+                .unwrap();
+        assert_eq!(t.as_deref(), Some("main"));
+        assert_eq!(op.as_deref(), Some("workspace:main"));
+
+        // Matches by case-insensitive name with no opener.
+        let (t, op) = resolve_target_workspace(&ws, &tab_ws, Some("work"), None).unwrap();
+        assert_eq!(t.as_deref(), Some("ws-2"));
+        assert_eq!(op.as_deref(), Some("workspace:ws-2"));
+
+        // Unknown workspace returns a clear error listing known workspaces.
+        let err = resolve_target_workspace(&ws, &tab_ws, Some("nope"), None).unwrap_err();
+        assert!(err.contains("unknown workspace nope"), "{err}");
+        assert!(err.contains("Work"), "{err}");
+    }
 }

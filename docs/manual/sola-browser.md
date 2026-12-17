@@ -131,6 +131,7 @@ without reloading.
 | HTTP Basic / Digest sign-ins | `~/.local/share/sola/browser/profiles/<uuid>/http-auth.json` (age-encrypted) |
 | Downloads list (shared) | `~/.local/share/sola/browser/shared/downloads.json` |
 | Visit history (shared) | `~/.local/share/sola/browser/shared/history.json` |
+| MP3 play positions (shared) | `~/.local/share/sola/browser/shared/mp3-positions.json` |
 
 The vault belongs to no profile: one account serves every profile, and
 its files are Vault's ([Vault](sola-vault.md#files)).
@@ -230,7 +231,9 @@ own address instead of downloading it to `~/Downloads`. The player streams
 directly with play/pause, scrubbing, ±15 s skip, playback speed (`0.75×` to
 `2×`), volume and mute, keyboard shortcuts (`Space`/`K`, `←`/`→`, `J`/`L`,
 `↑`/`↓`, `M`, `0`–`9`), media-key (`MPRIS`) controls, and a **Download**
-button when you do want to save the file. Client-generated `blob:` /
+button when you do want to save the file. Playback position is saved in
+`shared/mp3-positions.json` and resumes automatically across reloads and
+restarts (cleared when a track finishes). Client-generated `blob:` /
 `data:` exports and `POST` downloads still save to `~/Downloads`.
 
 ## Page menu

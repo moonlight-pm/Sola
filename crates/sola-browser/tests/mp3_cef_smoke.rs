@@ -26,15 +26,15 @@ use sola_browser::agent::{AgentOp, AgentReply, AgentRequest};
 use sola_browser::cef::ipc::{self, DownloadEvent, DownloadPhase, FromEngine, ToEngine};
 use sola_browser::engine::{NavCmd, TabInfo};
 
-/// ~1.04 s of valid MPEG-1 Layer III (128 kbps, 44.1 kHz, stereo) silent frames.
+/// ~5.2 s of valid MPEG-1 Layer III (128 kbps, 44.1 kHz, stereo) silent frames.
 fn sample_mp3_bytes() -> Vec<u8> {
     let mut frame = vec![0u8; 417];
     frame[0] = 0xFF;
     frame[1] = 0xFB;
     frame[2] = 0x90;
     frame[3] = 0x00;
-    let mut out = Vec::with_capacity(417 * 40);
-    for _ in 0..40 {
+    let mut out = Vec::with_capacity(417 * 200);
+    for _ in 0..200 {
         out.extend_from_slice(&frame);
     }
     out
@@ -477,4 +477,122 @@ fn mp3_links_open_in_player_and_download_on_request() {
     let saved = std::fs::read(dl_dir.join("james_ellis.mp3")).expect("saved MP3 file");
     assert_eq!(saved.len(), mp3.len());
     eprintln!("PASS 6: Download button saved james_ellis.mp3 ({} bytes)", saved.len());
+
+    // 7. Play position persists across reload AND full engine restart.
+    let inline_url = format!("{base}/inline.mp3");
+    h.send(ToEngine::Nav(NavCmd::LoadUrl(inline_url.clone())));
+    let _ = h.wait_for_tab_title(2, "inline.mp3", Duration::from_secs(10));
+    let _ = h.wait_audio_duration(2, Duration::from_secs(10));
+
+    // Pause and seek to 2.00 s; the player saves immediately on seeked/pause.
+    let _ = h.agent(
+        2,
+        AgentOp::Eval {
+            expression: "(() => { const a = document.getElementById('audio'); a.pause(); a.currentTime = 2.0; return a.currentTime; })()".into(),
+        },
+    );
+    let pos_path = tmp.path().join("data/sola/browser/shared/mp3-positions.json");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut saved_pos = None;
+    while Instant::now() < deadline {
+        let _ = h.pump(Duration::from_millis(50));
+        if let Some(p) = sola_browser::mp3_player::load_position_from(&pos_path, &inline_url) {
+            if p >= 1.5 {
+                saved_pos = Some(p);
+                break;
+            }
+        }
+    }
+    assert!(
+        saved_pos.is_some(),
+        "expected saved position in {} for {inline_url}",
+        pos_path.display()
+    );
+
+    // Reload tab and verify position restores near 2.0 s.
+    h.send(ToEngine::Nav(NavCmd::Reload));
+    thread::sleep(Duration::from_millis(300));
+    let _ = h.wait_audio_duration(2, Duration::from_secs(10));
+    let wait_resumed = |h: &mut EngineHarness, tab: u64| -> f64 {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut last = 0.0;
+        while Instant::now() < deadline {
+            let reply = h.agent(
+                tab,
+                AgentOp::Eval {
+                    expression: "document.getElementById('audio')?.currentTime ?? -1".into(),
+                },
+            );
+            if let Some(cur) = reply.data.as_ref().and_then(|v| v.as_f64()) {
+                last = cur;
+                if cur >= 1.5 {
+                    return cur;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("MP3 player did not restore position >= 1.5s; last currentTime={last}");
+    };
+    let after_reload = wait_resumed(&mut h, 2);
+    eprintln!("PASS 7a: MP3 position survived reload ({after_reload:.2}s)");
+
+    // Full engine helper restart against the same data directory.
+    drop(h);
+    let mut h2 = EngineHarness::spawn(tmp.path());
+    h2.send(ToEngine::OpenTab {
+        id: 10,
+        url: inline_url.clone(),
+        title: String::new(),
+    });
+    h2.send(ToEngine::SetActiveTab(10));
+    h2.send(ToEngine::ShowPage {
+        id: 10,
+        shown: true,
+    });
+    let _ = h2.wait_for_tab_title(10, "inline.mp3", Duration::from_secs(10));
+    let _ = h2.wait_audio_duration(10, Duration::from_secs(10));
+    let after_restart = wait_resumed(&mut h2, 10);
+    eprintln!("PASS 7b: MP3 position survived engine restart ({after_restart:.2}s)");
+
+    // 8. Offscreen tab in a non-front helper supports Snapshot and Screenshot.
+    h2.send(ToEngine::SetFront(false));
+    h2.send(ToEngine::OpenTab {
+        id: 11,
+        url: format!("{base}/page.html"),
+        title: String::new(),
+    });
+    let t = h2.wait_for_tab_title(11, "Normal Page", Duration::from_secs(10));
+    assert!(t.url.ends_with("/page.html"));
+    let snap = h2.agent(
+        11,
+        AgentOp::Snapshot {
+            interactive: false,
+            subtree_backend: None,
+            json: false,
+        },
+    );
+    assert!(snap.ok, "offscreen snapshot failed: {:?}", snap.error);
+    assert!(
+        snap.yaml.as_deref().unwrap_or("").contains("Hello Sola"),
+        "offscreen snapshot missing content: {:?}",
+        snap.yaml
+    );
+    let shot_path = tmp.path().join("offscreen-shot.png");
+    let shot = h2.agent(
+        11,
+        AgentOp::Screenshot {
+            path: shot_path.display().to_string(),
+        },
+    );
+    assert!(shot.ok, "offscreen screenshot failed: {:?}", shot.error);
+    let shot_bytes = std::fs::read(&shot_path).expect("offscreen PNG exists");
+    assert!(
+        shot_bytes.starts_with(b"\x89PNG\r\n\x1a\n") && shot_bytes.len() > 200,
+        "invalid offscreen PNG ({} bytes)",
+        shot_bytes.len()
+    );
+    eprintln!(
+        "PASS 8: offscreen non-front tab snapshot + screenshot OK ({} bytes)",
+        shot_bytes.len()
+    );
 }

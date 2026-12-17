@@ -183,6 +183,8 @@ pub(super) fn on_main_frame_navigate(browser_id: i32, url: &str) {
             reg.active.remove(&browser_id);
         }
     }
+    reg.inline_redirecting
+        .retain(|(bid, u), _| *bid != browser_id || *u == norm);
 }
 
 /// Drop all state for a closed browser (`TID_UI`).
@@ -193,6 +195,26 @@ pub(super) fn forget_browser(browser_id: i32) {
     reg.allowed_downloads.retain(|(bid, _), _| *bid != browser_id);
     reg.download_methods.retain(|(bid, _), _| *bid != browser_id);
     reg.inline_redirecting.retain(|(bid, _), _| *bid != browser_id);
+}
+
+/// Handle a play-position report from our MP3 player page (`TID_UI`).
+pub(super) fn handle_position_update(browser: Option<&cef::Browser>, payload: &str) {
+    let Some(browser) = browser else { return };
+    let Some((token, secs)) = mp3_player::parse_position_message(payload) else {
+        return;
+    };
+    let bid = browser.identifier();
+    let url = {
+        let reg = registry().lock().unwrap();
+        let Some(active) = reg.active.get(&bid) else {
+            return;
+        };
+        if active.download_token != token {
+            return;
+        }
+        active.spec.audio_url.clone()
+    };
+    mp3_player::save_position(&url, secs);
 }
 
 /// Handle a Download button click from our MP3 player page (`TID_UI`).
@@ -319,6 +341,7 @@ pub(super) fn resource_request_handler(
                 total_bytes,
                 autoplay: true,
                 downloadable: false,
+                resume_secs: None,
             };
             return Some(build_serve_handler(bid, spec));
         }
@@ -340,9 +363,11 @@ fn take_spec_for_serve(browser_id: i32, url: &str) -> Option<Mp3PlayerSpec> {
     reg.prune(now);
 
     if let Some(spec) = reg.pending.remove(&(browser_id, norm.clone())) {
+        reg.inline_redirecting.remove(&(browser_id, norm));
         return Some(spec);
     }
     if let Some(entry) = reg.pending_any.remove(&norm) {
+        reg.inline_redirecting.remove(&(browser_id, norm));
         return Some(entry.spec);
     }
     // Reload (⌘R) of an already-open MP3 player tab: re-serve cleanly without
@@ -357,9 +382,11 @@ fn take_spec_for_serve(browser_id: i32, url: &str) -> Option<Mp3PlayerSpec> {
     None
 }
 
-fn build_serve_handler(browser_id: i32, spec: Mp3PlayerSpec) -> cef::ResourceRequestHandler {
+fn build_serve_handler(browser_id: i32, mut spec: Mp3PlayerSpec) -> cef::ResourceRequestHandler {
+    spec.resume_secs = mp3_player::load_position(&spec.audio_url);
     let rendered = render_player_html(&spec);
     let url = spec.audio_url.clone();
+    let resume_secs = spec.resume_secs;
     let active = ActivePlayer {
         norm_url: norm_key(&url),
         download_url: url.clone(),
@@ -367,7 +394,7 @@ fn build_serve_handler(browser_id: i32, spec: Mp3PlayerSpec) -> cef::ResourceReq
         spec,
     };
     registry().lock().unwrap().active.insert(browser_id, active);
-    tracing::info!(browser_id, %url, "serving in-browser MP3 player");
+    tracing::info!(browser_id, %url, ?resume_secs, "serving in-browser MP3 player");
     Mp3ServeResourceRequestHandler::new(
         Arc::<[u8]>::from(rendered.html.into_bytes()),
         Arc::<str>::from(rendered.csp),
@@ -486,6 +513,7 @@ cef::wrap_resource_request_handler! {
                 total_bytes,
                 autoplay: true,
                 downloadable: true,
+                resume_secs: None,
             };
             tracing::info!(browser_id = bid, %url, %mime, "inline MP3 response → player");
             register_pending(bid, spec);
