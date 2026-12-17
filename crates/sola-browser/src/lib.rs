@@ -20,6 +20,7 @@ pub mod instance;
 pub mod integration;
 pub mod js_dialog;
 pub mod media;
+pub mod mp3_player;
 pub mod notify;
 pub mod page_menu;
 pub mod page_paste;

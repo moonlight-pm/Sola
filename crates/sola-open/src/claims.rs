@@ -58,7 +58,7 @@ pub fn builtin() -> Vec<Claim> {
         Claim::new(
             "sola-browser",
             &["http", "https"],
-            &["html", "htm", "xhtml", "pdf", "svg", "txt", "json", "xml"],
+            &["html", "htm", "xhtml", "pdf", "svg", "txt", "json", "xml", "mp3"],
         ),
         Claim::new("sola-paint", &[], sola_core::open_image::IMAGE_EXTENSIONS),
         Claim::new("sola-calendar", &[], sola_core::open_calendar::CALENDAR_EXTENSIONS),
@@ -156,5 +156,6 @@ mod tests {
         assert!(paint.covers(&Kind::Type("png".into())));
         assert!(!paint.covers(&Kind::Scheme("png".into())));
         assert!(builtin_of("sola-mail").unwrap().covers(&Kind::Scheme("mailto".into())));
+        assert!(builtin_of("sola-browser").unwrap().covers(&Kind::Type("mp3".into())));
     }
 }

@@ -14,6 +14,7 @@ pub mod frame;
 pub mod host;
 pub mod input;
 pub mod ipc;
+pub mod mp3;
 pub mod osr_telem;
 pub mod page_ime;
 pub mod paint;

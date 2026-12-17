@@ -521,6 +521,8 @@ struct CefThreadState {
     /// Path / name / truncated URL captured once. Progress ticks must not
     /// re-copy a multi-megabyte `data:` URL onto the UI thread.
     download_meta: RefCell<std::collections::HashMap<u32, DownloadMeta>>,
+    /// Download ids intercepted into the in-browser MP3 player (canceled silently).
+    intercepted_downloads: RefCell<std::collections::HashSet<u32>>,
     /// ⌘/Ctrl+left-press: JS href fallback. If Chromium already opened a
     /// tab via `on_before_popup`, this is ignored so we do not double-open.
     pending_new_tab_click: Cell<Option<(i32, i32, u32, u32)>>,
@@ -786,6 +788,7 @@ pub(super) fn run_worker(
         pending_created_title: RefCell::new(String::new()),
         download_last: RefCell::new(std::collections::HashMap::new()),
         download_meta: RefCell::new(std::collections::HashMap::new()),
+        intercepted_downloads: RefCell::new(std::collections::HashSet::new()),
         pending_new_tab_click: Cell::new(None),
         new_tab_click_armed: Cell::new(false),
         cmd_click_opened: Cell::new(false),
@@ -1351,6 +1354,7 @@ cef::wrap_life_span_handler! {
                     return;
                 }
                 crate::cef::agent::forget_browser(bid);
+                crate::cef::mp3::forget_browser(bid);
                 let removed = {
                     let mut tabs = state.tabs.borrow_mut();
                     if let Some(pos) = tabs.iter().position(|t| t.browser_id == bid) {
@@ -1650,6 +1654,7 @@ cef::wrap_display_handler! {
             let state = cef_state();
             let Some(browser) = browser else { return };
             let bid = browser.identifier();
+            crate::cef::mp3::on_main_frame_navigate(bid, &s);
             if set_tab_url_title_by_browser_id(&state, bid, Some(s), None) {
                 mark_snapshot_dirty(&state);
             }
@@ -1729,6 +1734,10 @@ cef::wrap_display_handler! {
             }
             if let Some(rest) = msg.strip_prefix(crate::paste_js::LINK_HIT_PREFIX) {
                 handle_link_hit(&cef_state(), crate::paste_js::parse_js_json_string(rest));
+                return 1;
+            }
+            if let Some(token) = msg.strip_prefix(crate::mp3_player::DOWNLOAD_CONSOLE_PREFIX) {
+                crate::cef::mp3::handle_download_request(browser.as_deref(), token.trim());
                 return 1;
             }
 
@@ -2227,16 +2236,25 @@ cef::wrap_download_handler! {
     impl DownloadHandler {
         fn can_download(
             &self,
-            _browser: Option<&mut cef::Browser>,
-            _url: Option<&cef::CefString>,
-            _request_method: Option<&cef::CefString>,
+            browser: Option<&mut cef::Browser>,
+            url: Option<&cef::CefString>,
+            request_method: Option<&cef::CefString>,
         ) -> ::std::os::raw::c_int {
+            if !crate::profiles::is_external() {
+                if let (Some(b), Some(u), Some(m)) = (browser, url, request_method) {
+                    crate::cef::mp3::note_download_method(
+                        b.identifier(),
+                        &u.to_string(),
+                        &m.to_string(),
+                    );
+                }
+            }
             1
         }
 
         fn on_before_download(
             &self,
-            _browser: Option<&mut cef::Browser>,
+            browser: Option<&mut cef::Browser>,
             download_item: Option<&mut cef::DownloadItem>,
             suggested_name: Option<&cef::CefString>,
             callback: Option<&mut cef::BeforeDownloadCallback>,
@@ -2250,6 +2268,28 @@ cef::wrap_download_handler! {
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| cef_string_userfree_display(&item.suggested_file_name()));
+            if !crate::profiles::is_external()
+                && try_intercept_mp3_download(browser.as_deref(), item, &suggested)
+            {
+                let id = item.id();
+                let state = cef_state();
+                state.intercepted_downloads.borrow_mut().insert(id);
+                let had_live = state.download_meta.borrow_mut().remove(&id).is_some();
+                state.download_last.borrow_mut().remove(&id);
+                if let Some(cb) = state.download_cbs.borrow_mut().remove(&id) {
+                    use cef::ImplDownloadItemCallback;
+                    cb.cancel();
+                }
+                if had_live {
+                    emit_download(download_event_from_item(
+                        item,
+                        crate::cef::ipc::DownloadPhase::Canceled,
+                        None,
+                    ));
+                }
+                // Returning 1 without calling `callback.cont` cancels the download in CEF.
+                return 1;
+            }
             let dest = crate::downloads::unique_dest(&suggested);
             let dest_s = dest.to_string_lossy().into_owned();
             if let Some(cb) = callback {
@@ -2286,6 +2326,21 @@ cef::wrap_download_handler! {
             }
             let id = item.id();
             let state = cef_state();
+            if state.intercepted_downloads.borrow().contains(&id) {
+                if item.is_in_progress() != 0 {
+                    if let Some(cb) = callback {
+                        use cef::ImplDownloadItemCallback;
+                        cb.cancel();
+                    }
+                }
+                if item.is_canceled() != 0
+                    || item.is_complete() != 0
+                    || item.is_interrupted() != 0
+                {
+                    state.intercepted_downloads.borrow_mut().remove(&id);
+                }
+                return;
+            }
             // Called on every received chunk. Cloning the callback each
             // time stalls the UI thread for a large file and slows the
             // download that is pumped on that same loop.
@@ -2304,6 +2359,16 @@ cef::wrap_download_handler! {
             } else {
                 DownloadPhase::Progress
             };
+            // `on_download_updated` can fire before `on_before_download` has
+            // accepted and named the download (or intercepted an MP3). Wait
+            // until `on_before_download` records it in `download_meta`.
+            if !state.download_meta.borrow().contains_key(&id) {
+                if phase != DownloadPhase::Progress {
+                    state.download_cbs.borrow_mut().remove(&id);
+                    state.download_last.borrow_mut().remove(&id);
+                }
+                return;
+            }
             if phase == DownloadPhase::Progress
                 && !should_emit_progress(&state, id, item.percent_complete())
             {
@@ -2499,6 +2564,11 @@ cef::wrap_request_handler! {
             // A web app's window: a link the user follows to another site
             // opens as a browser page. Redirects stay in the window.
             let main = frame.is_some_and(|f| f.is_main() != 0);
+            if main {
+                if let Some(b) = browser.as_deref() {
+                    crate::cef::mp3::on_main_frame_navigate(b.identifier(), &url);
+                }
+            }
             if main && user_gesture != 0 && is_redirect == 0 {
                 if let Some(b) = browser {
                     if leaves_app_site(b.identifier(), &url) {
@@ -2509,6 +2579,25 @@ cef::wrap_request_handler! {
                 }
             }
             0
+        }
+
+        fn resource_request_handler(
+            &self,
+            browser: Option<&mut cef::Browser>,
+            frame: Option<&mut cef::Frame>,
+            request: Option<&mut cef::Request>,
+            is_navigation: ::std::os::raw::c_int,
+            is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&cef::CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<cef::ResourceRequestHandler> {
+            crate::cef::mp3::resource_request_handler(
+                browser,
+                frame,
+                request,
+                is_navigation,
+                is_download,
+            )
         }
 
         fn auth_credentials(
@@ -6205,6 +6294,94 @@ fn leaves_app_site(browser_id: i32, url: &str) -> bool {
     start
         .as_deref()
         .is_some_and(|start| crate::popup::is_offsite_http(start, url))
+}
+
+/// True when `browser_id` is a web app window already showing a different page
+/// (so opening an MP3 should open a new window rather than replacing the app).
+pub(super) fn should_open_mp3_in_new_tab(browser_id: i32, target_url: &str) -> bool {
+    let state = cef_state();
+    let tabs = state.tabs.borrow();
+    let Some(tab) = tabs.iter().find(|t| t.browser_id == browser_id) else {
+        return false;
+    };
+    if tab.app_site.borrow().is_none() {
+        return false;
+    }
+    let cur = tab
+        .browser
+        .main_frame()
+        .map(|f| cef_string_userfree_display(&f.url()))
+        .unwrap_or_default();
+    let cur = cur.trim();
+    !cur.is_empty()
+        && !cur.eq_ignore_ascii_case("about:blank")
+        && crate::mp3_player::strip_fragment(cur) != crate::mp3_player::strip_fragment(target_url)
+}
+
+pub(super) fn open_mp3_chrome_tab(url: String) {
+    request_chrome_tab(&cef_state(), url, true);
+}
+
+fn try_intercept_mp3_download(
+    browser: Option<&cef::Browser>,
+    item: &cef::DownloadItem,
+    suggested: &str,
+) -> bool {
+    use cef::ImplDownloadItem;
+    let Some(browser) = browser else {
+        return false;
+    };
+    let bid = browser.identifier();
+    let url = cef_string_userfree_display(&item.url());
+    let original_url = cef_string_userfree_display(&item.original_url());
+    if crate::cef::mp3::take_allowed_download(bid, &url, &original_url) {
+        return false;
+    }
+    if crate::cef::mp3::is_non_get_download(bid, &url, &original_url) {
+        return false;
+    }
+    let mime = cef_string_userfree_display(&item.mime_type());
+    if !crate::mp3_player::is_mp3_download(&mime, suggested, &url, &original_url) {
+        return false;
+    }
+    let player_url = if crate::mp3_player::is_supported_scheme(&url) {
+        url.clone()
+    } else if crate::mp3_player::is_supported_scheme(&original_url) {
+        original_url.clone()
+    } else {
+        return false;
+    };
+    let disp = cef_string_userfree_display(&item.content_disposition());
+    let name_hint = if !suggested.is_empty() {
+        suggested.to_string()
+    } else {
+        crate::mp3_player::filename_from_disposition(&disp).unwrap_or_default()
+    };
+    let title = crate::mp3_player::display_title(&name_hint, &url, &original_url);
+    let total_bytes = u64::try_from(item.total_bytes()).ok().filter(|&n| n > 0);
+    let downloadable = !player_url.to_ascii_lowercase().starts_with("file://");
+    let spec = crate::mp3_player::Mp3PlayerSpec {
+        audio_url: player_url.clone(),
+        title: title.clone(),
+        total_bytes,
+        autoplay: true,
+        downloadable,
+    };
+    tracing::info!(
+        browser_id = bid,
+        %player_url,
+        %title,
+        %mime,
+        "MP3 download intercepted → in-browser player"
+    );
+    if should_open_mp3_in_new_tab(bid, &player_url) {
+        crate::cef::mp3::register_pending_any(spec);
+        request_chrome_tab(&cef_state(), player_url, true);
+    } else {
+        crate::cef::mp3::register_pending(bid, spec);
+        crate::cef::mp3::post_load_player(browser.clone(), player_url, false);
+    }
+    true
 }
 
 fn request_chrome_tab(state: &CefThreadState, url: String, activate: bool) {
