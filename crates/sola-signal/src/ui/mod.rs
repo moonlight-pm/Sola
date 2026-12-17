@@ -19,15 +19,16 @@ use std::time::{Duration, Instant};
 
 use iced::widget::scrollable::Viewport;
 use iced::widget::{Id as WidgetId, Space, Stack, column, container, image, row, text_editor};
-use iced::{Element, Event as IcedEvent, Length, Subscription, Task, Theme, event, keyboard, window};
+use iced::{Element, Event as IcedEvent, Length, Size, Subscription, Task, Theme, event, keyboard, window};
 use sola_bus::Message;
 use sola_bus::topics::{AppNotification, Topic};
 use sola_kit::app::{apply_theme_update, bus_subscription, is_self_quit};
 use sola_kit::clipboard::Offer;
 use sola_kit::components::file_picker::{FilePicker, Message as PickerMsg, Outcome};
-use sola_kit::components::style::{SPACE_LG, SPACE_MD, SPACE_SM};
+use sola_kit::components::style::{BAR_H, SPACE_LG, SPACE_MD, SPACE_SM};
 use sola_kit::components::text as kit_text;
 use sola_kit::components::text_input::{self, MenuEdit, MenuEdited};
+use sola_kit::components::window_frame::{Chrome, HEIGHT as FRAME_H};
 use sola_kit::theme::default_theme;
 
 use crate::engine::{Command, Event, lookup};
@@ -111,6 +112,7 @@ impl LoadError {
 #[derive(Debug, Clone)]
 pub enum Msg {
     WindowReady(Option<window::Id>),
+    WindowResized(Size),
     WindowFocus(bool),
     TitleDrag,
     TitleClose,
@@ -286,6 +288,7 @@ pub struct App {
     theme: Theme,
     float: sola_kit::FloatState,
     window_id: Option<window::Id>,
+    window_size: Size,
     focused: bool,
     linked: Linked,
     wire: Wire,
@@ -341,6 +344,7 @@ impl App {
             theme: default_theme(),
             float: sola_kit::FloatState::new(APP_ID),
             window_id: None,
+            window_size: Size::new(1100.0, 820.0),
             focused: true,
             linked: Linked::No { code: None, failed: None },
             wire: Wire::Connecting,
@@ -509,6 +513,9 @@ impl App {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     ..
                 }) => Some(Msg::Escape),
+                IcedEvent::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+                    Some(Msg::WindowResized(size))
+                }
                 IcedEvent::Window(window::Event::Focused) => Some(Msg::WindowFocus(true)),
                 IcedEvent::Window(window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
                 _ => None,
@@ -522,7 +529,16 @@ impl App {
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::WindowReady(id) => self.window_id = id,
+            Msg::WindowReady(id) => {
+                self.window_id = id;
+                if let Some(id) = id {
+                    return window::size(id).map(Msg::WindowResized);
+                }
+            }
+            Msg::WindowResized(size) => {
+                self.window_size = size;
+                return self.sync_pdf_viewport();
+            }
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
                 if focused {
@@ -945,6 +961,7 @@ impl App {
                 }
             }
             Msg::PdfReady { request_id, downloaded, result } => {
+                let (vw, vh) = self.pdf_viewport_size();
                 if let Some(Viewer::Pdf(viewer)) = &mut self.viewer
                     && viewer.request_id == request_id
                 {
@@ -954,7 +971,7 @@ impl App {
                     match result {
                         Ok(handover) => {
                             if let Some(session) = handover.take() {
-                                let mut doc = PdfDocState::new(session);
+                                let mut doc = PdfDocState::new(session, vw, vh);
                                 let task = doc.schedule_visible(request_id);
                                 viewer.state = PdfState::Ready(doc);
                                 return task;
@@ -1308,8 +1325,29 @@ impl App {
         }
     }
 
+    fn pdf_viewport_size(&self) -> (f32, f32) {
+        let chrome_h = match self.float.chrome_any() {
+            Chrome::Bare => 0.0,
+            Chrome::Tiled | Chrome::Floating => FRAME_H,
+        };
+        let w = self.window_size.width.max(200.0);
+        let h = (self.window_size.height - chrome_h - BAR_H - 1.0).max(200.0);
+        (w, h)
+    }
+
+    fn sync_pdf_viewport(&mut self) -> Task<Msg> {
+        let (vw, vh) = self.pdf_viewport_size();
+        if let Some(Viewer::Pdf(viewer)) = &mut self.viewer {
+            let request_id = viewer.request_id;
+            if let PdfState::Ready(doc) = &mut viewer.state {
+                return doc.set_viewport(request_id, vw, vh);
+            }
+        }
+        Task::none()
+    }
+
     fn on_bus(&mut self, message: &Message) -> Task<Msg> {
-        self.float.update(message);
+        let chrome_changed = self.float.update(message);
         apply_theme_update(message, &mut self.theme);
         if is_self_quit(message, APP_ID) {
             self.viewer = None;
@@ -1317,10 +1355,12 @@ impl App {
             self.keep_draft();
             return iced::exit();
         }
-        match Topic::parse(message) {
+        let pdf_task = if chrome_changed { self.sync_pdf_viewport() } else { Task::none() };
+        let menu_task = match Topic::parse(message) {
             Some(Topic::MenuAction(action)) if action.app_id == APP_ID => self.on_menu(&action.action_id),
             _ => Task::none(),
-        }
+        };
+        Task::batch([pdf_task, menu_task])
     }
 
     fn on_menu(&mut self, action: &str) -> Task<Msg> {

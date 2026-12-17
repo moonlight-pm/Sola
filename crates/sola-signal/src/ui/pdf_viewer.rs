@@ -18,7 +18,8 @@ use crate::media::{MediaKind, MediaSource};
 const PAGE_GAP: f32 = 16.0;
 const CANVAS_PAD: f32 = 24.0;
 const MAX_CACHED_PAGES: usize = 12;
-const ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// Zoom multipliers relative to Fit Page (`1.0` = fit page to viewport).
+const ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
 
 pub fn pdf_scroll_id() -> WidgetId {
     WidgetId::new("signal-pdf-scroll")
@@ -41,11 +42,13 @@ pub struct PdfDocState {
     pub session: PdfSession,
     pub page_sizes: Vec<(f32, f32)>,
     pub current_page: usize,
+    /// Zoom multiplier relative to Fit Page (`1.0` = Fit).
     pub zoom: f32,
     pub generation: u64,
     pub cache: PdfPageCache,
     pub in_flight: HashSet<(usize, u64)>,
     pub scroll_y: f32,
+    pub viewport_w: f32,
     pub viewport_h: f32,
 }
 
@@ -74,7 +77,7 @@ impl PdfViewer {
 }
 
 impl PdfDocState {
-    pub fn new(session: PdfSession) -> Self {
+    pub fn new(session: PdfSession, viewport_w: f32, viewport_h: f32) -> Self {
         let page_sizes = session.page_sizes().to_vec();
         let generation = session.current_generation();
         Self {
@@ -86,12 +89,17 @@ impl PdfDocState {
             cache: PdfPageCache::new(MAX_CACHED_PAGES),
             in_flight: HashSet::new(),
             scroll_y: 0.0,
-            viewport_h: 900.0,
+            viewport_w: viewport_w.max(120.0),
+            viewport_h: viewport_h.max(120.0),
         }
     }
 
     pub fn page_count(&self) -> usize {
         self.page_sizes.len()
+    }
+
+    pub fn is_fit(&self) -> bool {
+        (self.zoom - 1.0).abs() < 0.005
     }
 
     pub fn zoom_percent(&self) -> u32 {
@@ -106,11 +114,36 @@ impl PdfDocState {
         self.zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 0.01
     }
 
+    /// Logical pixels per PDF point at the current viewport size and zoom multiplier.
+    pub fn effective_pt_scale(&self) -> f32 {
+        fit_pt_scale(&self.page_sizes, self.viewport_w, self.viewport_h) * self.zoom
+    }
+
+    /// Update the available PDF viewport dimensions (on window resize or scroll bounds)
+    /// and re-render visible pages if the fit scale changed meaningfully.
+    pub fn set_viewport(&mut self, request_id: u64, viewport_w: f32, viewport_h: f32) -> Task<Msg> {
+        let w = viewport_w.max(120.0);
+        let h = viewport_h.max(120.0);
+        if (w - self.viewport_w).abs() < 1.5 && (h - self.viewport_h).abs() < 1.5 {
+            return Task::none();
+        }
+        let old_scale = self.effective_pt_scale();
+        self.viewport_w = w;
+        self.viewport_h = h;
+        let new_scale = self.effective_pt_scale();
+        if ((new_scale - old_scale) / old_scale.max(0.01)).abs() >= 0.015 {
+            self.generation = self.session.bump_generation();
+            self.in_flight.clear();
+        }
+        self.schedule_visible(request_id)
+    }
+
     /// Y offset of the top of each page inside the scrollable column.
     pub fn page_y(&self, page_index: usize) -> f32 {
+        let pt_scale = self.effective_pt_scale();
         let mut y = CANVAS_PAD;
         for &(w, h) in self.page_sizes.iter().take(page_index) {
-            let (_, dh) = page_display_size((w, h), self.zoom);
+            let (_, dh) = page_display_size((w, h), pt_scale);
             y += dh + PAGE_GAP;
         }
         y
@@ -119,18 +152,25 @@ impl PdfDocState {
     /// Update viewport scroll metrics and return any newly needed page render tasks.
     pub fn on_scroll(&mut self, request_id: u64, viewport: Viewport) -> Task<Msg> {
         self.scroll_y = viewport.absolute_offset().y.max(0.0);
-        let h = viewport.bounds().height;
-        if h > 0.0 {
-            self.viewport_h = h;
-        }
-        let (current, first, last) = visible_page_range(&self.page_sizes, self.zoom, self.scroll_y, self.viewport_h);
+        let bounds = viewport.bounds();
+        let resize_task = if bounds.width > 0.0 && bounds.height > 0.0 {
+            self.set_viewport(request_id, bounds.width, bounds.height)
+        } else {
+            Task::none()
+        };
+        let pt_scale = self.effective_pt_scale();
+        let (current, first, last) =
+            visible_page_range(&self.page_sizes, pt_scale, self.scroll_y, self.viewport_h);
         self.current_page = current;
-        self.schedule_range(request_id, first, last)
+        let render_task = self.schedule_range(request_id, first, last);
+        Task::batch([resize_task, render_task])
     }
 
     /// Queue renders for the pages currently in view (with ±1 page prefetch).
     pub fn schedule_visible(&mut self, request_id: u64) -> Task<Msg> {
-        let (_, first, last) = visible_page_range(&self.page_sizes, self.zoom, self.scroll_y, self.viewport_h);
+        let pt_scale = self.effective_pt_scale();
+        let (_, first, last) =
+            visible_page_range(&self.page_sizes, pt_scale, self.scroll_y, self.viewport_h);
         self.schedule_range(request_id, first, last)
     }
 
@@ -141,14 +181,22 @@ impl PdfDocState {
         }
         let page = target_page.min(self.page_sizes.len() - 1);
         self.current_page = page;
+        let pt_scale = self.effective_pt_scale();
+        let max_page_w = self
+            .page_sizes
+            .iter()
+            .map(|&s| page_display_size(s, pt_scale).0)
+            .fold(0.0f32, f32::max);
+        let content_w = max_page_w + 2.0 * CANVAS_PAD;
+        let x = ((content_w - self.viewport_w) * 0.5).max(0.0);
         let y = (self.page_y(page) - CANVAS_PAD).max(0.0);
         self.scroll_y = y;
-        let scroll_task = iced::widget::operation::scroll_to(pdf_scroll_id(), AbsoluteOffset { x: 0.0, y });
+        let scroll_task = iced::widget::operation::scroll_to(pdf_scroll_id(), AbsoluteOffset { x, y });
         let render_task = self.schedule_visible(request_id);
         Task::batch([scroll_task, render_task])
     }
 
-    /// Step zoom level (`-1` out, `+1` in, or reset to `1.0`), preserving approximate page position.
+    /// Set zoom multiplier (`1.0` = Fit Page), preserving the current page position.
     pub fn set_zoom(&mut self, request_id: u64, new_zoom: f32) -> Task<Msg> {
         let clamped = new_zoom.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
         if (clamped - self.zoom).abs() < 0.005 {
@@ -173,7 +221,7 @@ impl PdfDocState {
         let prefetch_start = first.saturating_sub(1);
         let prefetch_end = (last + 1).min(self.page_sizes.len() - 1);
         let generation = self.generation;
-        let zoom = self.zoom;
+        let pt_scale = self.effective_pt_scale();
 
         // Render visible pages first, then prefetch neighbors.
         let mut order: Vec<usize> = (first..=last.min(self.page_sizes.len() - 1)).collect();
@@ -189,7 +237,7 @@ impl PdfDocState {
             if self.cache.has_fresh(page_index, generation) || self.in_flight.contains(&(page_index, generation)) {
                 continue;
             }
-            if let Some(rx) = self.session.request_page(page_index, zoom, generation) {
+            if let Some(rx) = self.session.request_page(page_index, pt_scale, generation) {
                 self.in_flight.insert((page_index, generation));
                 tasks.push(Task::perform(
                     async move {
@@ -203,6 +251,18 @@ impl PdfDocState {
         }
         Task::batch(tasks)
     }
+}
+
+/// Logical pixels per PDF point that fits the whole page inside `(viewport_w, viewport_h)`.
+pub fn fit_pt_scale(page_sizes: &[(f32, f32)], viewport_w: f32, viewport_h: f32) -> f32 {
+    let Some(&(pt_w, pt_h)) = page_sizes.first() else {
+        return 1.0;
+    };
+    let avail_w = (viewport_w - 2.0 * CANVAS_PAD - scroll::CLEARANCE - 1.0).max(120.0);
+    let avail_h = (viewport_h - 2.0 * CANVAS_PAD - 1.0).max(120.0);
+    let sx = avail_w / pt_w.max(1.0);
+    let sy = avail_h / pt_h.max(1.0);
+    sx.min(sy).clamp(0.1, 8.0)
 }
 
 /// Bounded LRU cache of rendered PDF page bitmaps. Keeps stale-zoom bitmaps as
@@ -249,7 +309,7 @@ impl PdfPageCache {
 /// Compute `(current_page, first_visible_page, last_visible_page)` from scroll offset & viewport height.
 pub fn visible_page_range(
     page_sizes: &[(f32, f32)],
-    zoom: f32,
+    pt_scale: f32,
     scroll_y: f32,
     viewport_h: f32,
 ) -> (usize, usize, usize) {
@@ -266,7 +326,7 @@ pub fn visible_page_range(
     let mut current = 0usize;
 
     for (i, &(w, h)) in page_sizes.iter().enumerate() {
-        let (_, dh) = page_display_size((w, h), zoom);
+        let (_, dh) = page_display_size((w, h), pt_scale);
         let page_top = y;
         let page_bottom = y + dh;
         if page_bottom >= top && page_top <= bottom {
@@ -337,9 +397,10 @@ impl App {
                         (doc.current_page + 1 < doc.page_count()).then_some(Msg::PdfStepPage(1)),
                     ));
             }
+            let zoom_label = if doc.is_fit() { "Fit".into() } else { format!("{}%", doc.zoom_percent()) };
             right = right
                 .push(bar_btn("−".into(), doc.can_zoom_out().then_some(Msg::PdfZoomStep(-1))))
-                .push(bar_btn(format!("{}%", doc.zoom_percent()), Some(Msg::PdfZoomReset)))
+                .push(bar_btn(zoom_label, (!doc.is_fit()).then_some(Msg::PdfZoomReset)))
                 .push(bar_btn("+".into(), doc.can_zoom_in().then_some(Msg::PdfZoomStep(1))));
         }
 
@@ -434,14 +495,19 @@ impl App {
                     .into()
             }
             PdfState::Ready(doc) => {
+                let pt_scale = doc.effective_pt_scale();
+                let mut max_page_w = 0.0f32;
+                let mut total_pages_h = 0.0f32;
+
                 let mut pages = column![]
                     .spacing(PAGE_GAP)
-                    .padding(Padding::from([CANVAS_PAD, SPACE_LG]))
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill);
+                    .padding(Padding::from([CANVAS_PAD, CANVAS_PAD]))
+                    .align_x(Alignment::Center);
 
                 for (i, &pt_size) in doc.page_sizes.iter().enumerate() {
-                    let (w, h) = page_display_size(pt_size, doc.zoom);
+                    let (w, h) = page_display_size(pt_size, pt_scale);
+                    max_page_w = max_page_w.max(w);
+                    total_pages_h += h;
                     let sheet: Element<'a, Msg> = match doc.cache.get(i) {
                         Some(handle) => container(
                             image(handle.clone())
@@ -462,9 +528,35 @@ impl App {
                     pages = pages.push(sheet);
                 }
 
-                scroll::scrollable(pages)
+                let gaps_h = PAGE_GAP * doc.page_sizes.len().saturating_sub(1) as f32;
+                let total_h = total_pages_h + gaps_h + 2.0 * CANVAS_PAD;
+                let content_w = max_page_w + 2.0 * CANVAS_PAD;
+                let needs_h_scroll = content_w > doc.viewport_w - scroll::CLEARANCE + 0.5;
+
+                // Keep pages centered horizontally even when zoomed in (Direction::Both gives
+                // children an infinite width limit, so an explicit container width prevents
+                // pages from collapsing to the top-left corner). When all pages fit vertically
+                // (e.g. a 1-page PDF in Fit mode), center vertically too.
+                let mut canvas = if needs_h_scroll {
+                    let w = content_w.max(doc.viewport_w);
+                    container(pages).width(Length::Fixed(w)).center_x(Length::Fixed(w))
+                } else {
+                    container(pages).width(Length::Fill).center_x(Length::Fill)
+                };
+                if total_h <= doc.viewport_h {
+                    let h = (doc.viewport_h - 1.0).max(total_h);
+                    canvas = canvas.height(Length::Fixed(h)).center_y(Length::Fixed(h));
+                }
+
+                let direction = if needs_h_scroll {
+                    Direction::Both { vertical: scroll::bar(), horizontal: scroll::bar() }
+                } else {
+                    Direction::Vertical(scroll::bar())
+                };
+
+                scroll::scrollable(canvas)
                     .id(pdf_scroll_id())
-                    .direction(Direction::Both { vertical: scroll::bar(), horizontal: scroll::bar() })
+                    .direction(direction)
                     .on_scroll(Msg::PdfScrolled)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -508,18 +600,38 @@ mod tests {
 
     #[test]
     fn visible_range_tracks_scroll_position() {
-        // 5 US Letter pages (612 x 792 pt -> 990 px tall at zoom 1.0).
+        // 5 US Letter pages (612 x 792 pt -> 990 px tall at pt_scale 1.25).
         let pages = vec![(612.0, 792.0); 5];
-        assert_eq!(visible_page_range(&pages, 1.0, 0.0, 800.0), (0, 0, 0));
-        assert_eq!(visible_page_range(&pages, 1.0, 900.0, 800.0), (1, 0, 1));
-        assert_eq!(visible_page_range(&pages, 1.0, 2100.0, 800.0), (2, 2, 2));
+        assert_eq!(visible_page_range(&pages, 1.25, 0.0, 800.0), (0, 0, 0));
+        assert_eq!(visible_page_range(&pages, 1.25, 900.0, 800.0), (1, 0, 1));
+        assert_eq!(visible_page_range(&pages, 1.25, 2100.0, 800.0), (2, 2, 2));
+    }
+
+    #[test]
+    fn fit_scale_fits_both_portrait_and_landscape_pages() {
+        // Portrait US Letter in a wide landscape viewport -> height-constrained.
+        let letter = vec![(612.0, 792.0)];
+        let scale = fit_pt_scale(&letter, 1200.0, 900.0);
+        let (w, h) = page_display_size(letter[0], scale);
+        assert!(w <= 1200.0 - 2.0 * CANVAS_PAD - scroll::CLEARANCE);
+        assert!((h - (900.0 - 2.0 * CANVAS_PAD - 1.0)).abs() < 1.0, "expected full-height fit, got {h}");
+
+        // Wide landscape slide in a tall narrow viewport -> width-constrained.
+        let slide = vec![(960.0, 540.0)];
+        let scale = fit_pt_scale(&slide, 700.0, 1000.0);
+        let (w, h) = page_display_size(slide[0], scale);
+        assert!(
+            (w - (700.0 - 2.0 * CANVAS_PAD - scroll::CLEARANCE - 1.0)).abs() < 1.0,
+            "expected full-width fit, got {w}"
+        );
+        assert!(h <= 1000.0 - 2.0 * CANVAS_PAD);
     }
 
     #[test]
     fn zoom_steps_bound_cleanly() {
         assert_eq!(next_zoom_step(1.0, 1), 1.25);
         assert_eq!(next_zoom_step(1.0, -1), 0.75);
-        assert_eq!(next_zoom_step(2.0, 1), 2.0);
+        assert_eq!(next_zoom_step(3.0, 1), 3.0);
         assert_eq!(next_zoom_step(0.5, -1), 0.5);
         assert_eq!(next_zoom_step(1.5, 0), 1.0);
     }

@@ -20,9 +20,7 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use tokio::sync::oneshot;
 
 /// Cap rendered page bitmaps so giant posters cannot overflow `u16` or blow up RAM.
-const MAX_RENDER_SIDE: f32 = 2400.0;
-/// Base logical pixel scale from PDF points (72 pt/in → 90 px/in, ~765 px wide for US Letter).
-pub const BASE_PT_SCALE: f32 = 1.25;
+const MAX_RENDER_SIDE: f32 = 3072.0;
 /// Supersampling factor for crisp HiDPI text.
 const RENDER_SUPERSAMPLE: f32 = 2.0;
 
@@ -37,7 +35,7 @@ pub struct RenderedPage {
 
 struct RenderJob {
     page_index: usize,
-    zoom: f32,
+    pt_scale: f32,
     generation: u64,
     reply: oneshot::Sender<RenderedPage>,
 }
@@ -104,11 +102,11 @@ impl PdfSession {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Queue a background render of `page_index` at `zoom`, returning a oneshot receiver.
-    pub fn request_page(&self, page_index: usize, zoom: f32, generation: u64) -> Option<oneshot::Receiver<RenderedPage>> {
+    /// Queue a background render of `page_index` at `pt_scale` (logical px per PDF pt).
+    pub fn request_page(&self, page_index: usize, pt_scale: f32, generation: u64) -> Option<oneshot::Receiver<RenderedPage>> {
         let tx = self.tx.as_ref()?;
         let (reply, rx) = oneshot::channel();
-        tx.send(RenderJob { page_index, zoom, generation, reply }).ok()?;
+        tx.send(RenderJob { page_index, pt_scale, generation, reply }).ok()?;
         Some(rx)
     }
 }
@@ -123,14 +121,14 @@ impl Drop for PdfSession {
     }
 }
 
-/// Logical display size in UI pixels for a PDF page of `(pt_w, pt_h)` at `zoom`.
-pub fn page_display_size((pt_w, pt_h): (f32, f32), zoom: f32) -> (f32, f32) {
-    let scale = BASE_PT_SCALE * zoom.clamp(0.25, 4.0);
+/// Logical display size in UI pixels for a PDF page of `(pt_w, pt_h)` at `pt_scale` px/pt.
+pub fn page_display_size((pt_w, pt_h): (f32, f32), pt_scale: f32) -> (f32, f32) {
+    let scale = pt_scale.clamp(0.05, 16.0);
     ((pt_w * scale).max(40.0), (pt_h * scale).max(40.0))
 }
 
-fn compute_render_scale((pt_w, pt_h): (f32, f32), zoom: f32) -> f32 {
-    let desired = BASE_PT_SCALE * zoom.clamp(0.25, 4.0) * RENDER_SUPERSAMPLE;
+fn compute_render_scale((pt_w, pt_h): (f32, f32), pt_scale: f32) -> f32 {
+    let desired = pt_scale.clamp(0.05, 16.0) * RENDER_SUPERSAMPLE;
     let longest = pt_w.max(pt_h).max(1.0);
     let max_scale = MAX_RENDER_SIDE / longest;
     desired.min(max_scale).max(1.0 / longest)
@@ -152,7 +150,7 @@ fn worker_loop(data: Arc<Vec<u8>>, rx: mpsc::Receiver<RenderJob>, generation: Ar
             continue;
         };
         let dims = page.render_dimensions();
-        let scale = compute_render_scale(dims, job.zoom);
+        let scale = compute_render_scale(dims, job.pt_scale);
         let pixmap = hayro::render(
             page,
             &cache,
@@ -216,7 +214,7 @@ mod tests {
         let session = PdfSession::open_bytes(minimal_pdf()).expect("opens minimal PDF");
         assert_eq!(session.page_sizes(), &[(200.0, 300.0)]);
         let generation = session.current_generation();
-        let rx = session.request_page(0, 1.0, generation).expect("queued");
+        let rx = session.request_page(0, 1.25, generation).expect("queued");
         let rendered = rx.blocking_recv().expect("rendered");
         assert_eq!(rendered.page_index, 0);
         assert_eq!(rendered.generation, generation);
