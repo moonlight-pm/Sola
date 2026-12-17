@@ -80,7 +80,7 @@ to another browser.
 | Bus `OpenUrl` | A running Browser opens the page; the shell starts Browser only when it is not running |
 
 A link from outside opens in a new page window in front, focused, right
-after the focused window in the bar. A local HTML or PDF path (absolute,
+after the focused window in the bar. A local HTML, PDF, or MP3 path (absolute,
 or relative to the program that opens it) is opened as a `file://` URL.
 `SOLA_BROWSER` names another binary to start. If the binary is missing,
 the open fails.
@@ -223,6 +223,16 @@ seen yet.
 Oath's `pkg:cef` is built with H.264 and AAC, so typical MP4 video,
 Steam store trailers included, plays.
 
+Clicking a link to an MP3 (including links whose server sends
+`Content-Disposition: attachment` or `application/octet-stream`), or
+opening a local `.mp3` file, opens an in-browser MP3 player at the audio's
+own address instead of downloading it to `~/Downloads`. The player streams
+directly with play/pause, scrubbing, ±15 s skip, playback speed (`0.75×` to
+`2×`), volume and mute, keyboard shortcuts (`Space`/`K`, `←`/`→`, `J`/`L`,
+`↑`/`↓`, `M`, `0`–`9`), media-key (`MPRIS`) controls, and a **Download**
+button when you do want to save the file. Client-generated `blob:` /
+`data:` exports and `POST` downloads still save to `~/Downloads`.
+
 ## Page menu
 
 Right-click a page for the desk's right-click menu, which the Shell draws
@@ -311,7 +321,7 @@ The **download** button (right of the vault) is always in the top bar.
 - Click the button for the list. Long names shorten in the middle. Rows
   in progress show the percentage and **Cancel**. Finished rows open the
   file in the app Sola keeps for its type (Paint for an image, Browser for a
-  PDF); a type nothing claims does not open. A failed row says why (no
+  PDF or MP3); a type nothing claims does not open. A failed row says why (no
   space, timed out, incomplete, network error, and so on). **×** removes
   the row from the list only; the file stays.
 - After a download finishes, the button stays accent until you open the
