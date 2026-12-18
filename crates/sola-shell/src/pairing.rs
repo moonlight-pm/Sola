@@ -48,8 +48,16 @@ pub struct Pairing {
 }
 
 impl Pairing {
-    pub fn announce(&mut self, tab: Announced) {
+    /// Announce (or update) a tab record. Returns `true` when the pairing
+    /// fields changed (new tab, or different app/pid/seq/window_id/background),
+    /// and `false` when the announcement is identical to what was already known
+    /// (e.g. an icon-only `Topic::Tab` update).
+    pub fn announce(&mut self, tab: Announced) -> bool {
+        if self.tabs.get(&tab.key) == Some(&tab) {
+            return false;
+        }
         self.tabs.insert(tab.key.clone(), tab);
+        true
     }
 
     /// The app closed a tab. Returns the window it was.
@@ -371,4 +379,12 @@ mod tests {
         assert!(p.pair(&window).is_empty(), "an unnamed close spends the tab");
     }
 
+    #[test]
+    fn announce_reports_false_when_unchanged() {
+        let mut p = Pairing::default();
+        assert!(p.announce(tab("t/a", 7, 1)));
+        assert!(!p.announce(tab("t/a", 7, 1)));
+        assert!(p.announce(named("t/a", 7, 1, 10)));
+        assert!(!p.announce(named("t/a", 7, 1, 10)));
+    }
 }

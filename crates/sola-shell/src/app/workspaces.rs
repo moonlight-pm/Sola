@@ -15,7 +15,7 @@ pub struct WorkspaceState {
     /// The window that had focus when each workspace was left (by id).
     focus: HashMap<String, u32>,
     /// Last published `Topic::Workspaces`.
-    sent: Option<Workspaces>,
+    pub(super) sent: Option<Workspaces>,
     /// Last published workspace of each window.
     sent_windows: HashMap<u32, String>,
     /// Last published `Topic::FocusPinned`.

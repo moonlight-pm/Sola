@@ -312,6 +312,8 @@ pub struct App<E: Engine> {
     quit_apps: crate::quit_apps::QuitApps,
     /// Each page's favicon file, named on its tab ([`favicons`]).
     page_icons: HashMap<TabId, String>,
+    /// Bounded per-page cache of content-hashed favicon PNGs on disk.
+    favicon_cache: favicons::FaviconCache,
     /// Each page's videos, told to sola-river ([`videos`]).
     videos: videos::Videos,
     /// Web apps: the pages hosted as their own apps ([`webapps`]).
@@ -433,7 +435,8 @@ impl<E: Engine> App<E> {
     ) -> Self {
         let page_menus = engine.page_menus_handle();
         // The last run's page favicons: each page sends its own again.
-        favicons::clear();
+        let mut favicon_cache = favicons::FaviconCache::new_default();
+        favicon_cache.clear();
         let mut app = Self {
             engine,
             windows: crate::page_windows::PageWindows::new(app_id, slot.clone()),
@@ -459,6 +462,7 @@ impl<E: Engine> App<E> {
             page_ids: HashMap::new(),
             quit_apps: crate::quit_apps::QuitApps::load(),
             page_icons: HashMap::new(),
+            favicon_cache,
             videos: videos::Videos::default(),
             webapps: webapps::WebApps::default(),
             url_field: String::new(),
@@ -832,6 +836,8 @@ impl<E: Engine> App<E> {
         }
         for id in self.windows.open_tabs() {
             if !ids.contains(&id) {
+                self.webapps.favicons.remove(&id);
+                self.forget_page_icon(id);
                 tasks.push(self.windows.close(id).map(|_| Msg::Noop));
             }
         }

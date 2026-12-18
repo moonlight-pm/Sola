@@ -184,6 +184,12 @@ impl<E: Engine> App<E> {
         if let Some(app) = self.webapps.tabs.remove(&old) {
             self.webapps.tabs.insert(new, app);
         }
+        if let Some(icon) = self.page_icons.remove(&old) {
+            self.page_icons.insert(new, icon);
+        }
+        if let Some(png) = self.webapps.favicons.remove(&old) {
+            self.webapps.favicons.insert(new, png);
+        }
         self.cached_tabs[at] = TabInfo {
             is_loading: url != BLANK_URL,
             profile: profile.to_string(),

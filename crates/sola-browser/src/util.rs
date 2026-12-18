@@ -136,29 +136,52 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Pick one CEF favicon URL. Prefers raster (png/ico/gif) over svg.
+/// Pick one CEF favicon URL. Accepts `http(s)://`, `blob:`, and `data:`.
+/// Prefers dynamic `blob:` icons, then raster (`png`/`ico`/`gif`/`jpg`/`webp`/`bmp`
+/// or raster `data:image/*`) over SVG, taking the latest matching entry.
 pub fn pick_favicon_url(urls: &[String]) -> Option<&str> {
-    let http: Vec<&str> = urls
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    pick_favicon_url_strs(&refs)
+}
+
+pub(crate) fn pick_favicon_url_strs<'a>(urls: &[&'a str]) -> Option<&'a str> {
+    let usable: Vec<&'a str> = urls
         .iter()
-        .map(|s| s.trim())
+        .copied()
+        .map(str::trim)
         .filter(|s| {
-            let l = s.to_ascii_lowercase();
-            l.starts_with("https://") || l.starts_with("http://")
+            crate::favicon::is_http_url(s)
+                || crate::favicon::is_blob_url(s)
+                || crate::favicon::is_data_url(s)
         })
         .collect();
-    if http.is_empty() {
+    if usable.is_empty() {
         return None;
     }
-    let raster = http.iter().copied().rev().find(|s| {
-        let l = s.to_ascii_lowercase();
-        l.contains(".png")
-            || l.contains(".ico")
-            || l.contains(".gif")
-            || l.contains(".jpg")
-            || l.contains(".jpeg")
-            || l.contains(".webp")
-    });
-    raster.or_else(|| http.last().copied())
+    // `blob:` URLs can only be created dynamically by script (e.g. canvas
+    // spinners / status indicators), so prefer the latest `blob:` over static
+    // `<link rel="icon">` entries that may remain later in `<head>`.
+    if let Some(blob) = usable.iter().copied().rev().find(|s| crate::favicon::is_blob_url(s)) {
+        return Some(blob);
+    }
+    let raster = usable.iter().copied().rev().find(|s| is_raster_favicon_url(s));
+    raster.or_else(|| usable.last().copied())
+}
+
+fn is_raster_favicon_url(url: &str) -> bool {
+    if crate::favicon::is_data_url(url) {
+        let meta = url[5..].split(',').next().unwrap_or("");
+        let mime = meta.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        return mime.starts_with("image/") && mime != "image/svg+xml";
+    }
+    let l = url.to_ascii_lowercase();
+    l.contains(".png")
+        || l.contains(".ico")
+        || l.contains(".gif")
+        || l.contains(".jpg")
+        || l.contains(".jpeg")
+        || l.contains(".webp")
+        || l.contains(".bmp")
 }
 
 /// `https://host/path` → `https://host/favicon.ico` when CEF only lists
@@ -442,12 +465,47 @@ mod tests {
     }
 
     #[test]
-    fn pick_favicon_url_skips_non_http() {
+    fn pick_favicon_url_accepts_blob_and_data_and_skips_internal() {
         let urls = [
             "data:image/png;base64,xx".into(),
             "https://a/favicon.ico".into(),
         ];
+        // Both are raster; the later entry wins.
         assert_eq!(pick_favicon_url(&urls), Some("https://a/favicon.ico"));
+
+        // Dynamic data: URL placed last (or alone) is accepted.
+        let data_last = [
+            "https://a/favicon.ico".into(),
+            "data:image/png;base64,xx".into(),
+        ];
+        assert_eq!(
+            pick_favicon_url(&data_last),
+            Some("data:image/png;base64,xx")
+        );
+        assert_eq!(
+            pick_favicon_url(&["data:image/svg+xml,%3Csvg%3E%3C/svg%3E".into()]),
+            Some("data:image/svg+xml,%3Csvg%3E%3C/svg%3E")
+        );
+
+        // Dynamic blob: URL wins even when a static raster link appears after it.
+        let blob_first = [
+            "blob:https://illuno.io/abc-123".into(),
+            "https://illuno.io/icon.png".into(),
+        ];
+        assert_eq!(
+            pick_favicon_url(&blob_first),
+            Some("blob:https://illuno.io/abc-123")
+        );
+        let blob_last = [
+            "https://illuno.io/icon.png".into(),
+            "blob:https://illuno.io/def-456".into(),
+        ];
+        assert_eq!(
+            pick_favicon_url(&blob_last),
+            Some("blob:https://illuno.io/def-456")
+        );
+
+        // Internal browser schemes are still skipped.
         assert_eq!(pick_favicon_url(&["chrome://theme/IDR".into()]), None);
     }
 

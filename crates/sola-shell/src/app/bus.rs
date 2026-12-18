@@ -707,14 +707,21 @@ impl Shell {
                 self.tab_icons.remove(&tab.key);
             }
         }
-        self.pairing.announce(crate::pairing::Announced {
+        let announced = crate::pairing::Announced {
             key: tab.key,
             app_id: tab.app_id,
             pid: tab.pid,
             seq: tab.seq,
             window_id: tab.window_id,
             background: tab.background,
-        });
+        };
+        let key = announced.key.clone();
+        let pairing_changed = self.pairing.announce(announced);
+        // Fast path for dynamic favicon updates on an already-paired tab: only
+        // `tab_icons` changed, so skip re-pairing, workspace sync, and layout save.
+        if !pairing_changed && self.pairing.window_of(&key).is_some() {
+            return;
+        }
         if self.pair_tabs(std::time::Instant::now()) {
             self.sync_floats();
             self.keep_focus_on_screen();

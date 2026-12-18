@@ -3642,6 +3642,66 @@ mod hide_tests {
         assert!(shell.places.sent(5).is_none(), "gone with its window");
     }
 
+    #[test]
+    fn icon_only_tab_updates_refresh_tab_icons_without_re_syncing_layout() {
+        use sola_bus::topics::{Tab, Topic};
+        const WEB_APP: &str = "web-b378e9b0-3a96-42f0-99a3-56be3cfff6fe";
+        let mut shell = test_shell(Vec::new(), None, &[]);
+        let send = |shell: &mut Shell, t: Topic| {
+            let mut m = t.to_message();
+            m.sticky = true;
+            let _ = shell.handle_bus(&m);
+        };
+        let pid = std::process::id();
+        let mut page = win(7, WEB_APP, "Dispatch");
+        page.pid = Some(pid);
+        send(&mut shell, Topic::Windows(vec![page]));
+        let base_tab = Tab {
+            key: format!("{WEB_APP}/dispatch-1"),
+            app_id: WEB_APP.into(),
+            pid,
+            seq: 1,
+            window_id: Some(7),
+            background: false,
+            icon: None,
+        };
+        send(&mut shell, Topic::Tab(base_tab.clone()));
+        assert_eq!(shell.pairing.window_of(&base_tab.key), Some(7));
+
+        // Clear workspace snapshot so we can detect if sync_workspaces ran.
+        shell.workspace.sent = None;
+        send(
+            &mut shell,
+            Topic::Tab(Tab {
+                icon: Some("/tmp/dispatch-1-frame1.png".into()),
+                ..base_tab.clone()
+            }),
+        );
+        assert_eq!(
+            shell.tab_icons.get(&base_tab.key).map(String::as_str),
+            Some("/tmp/dispatch-1-frame1.png")
+        );
+        assert!(
+            shell.workspace.sent.is_none(),
+            "icon-only update on an already-paired tab must skip sync_workspaces"
+        );
+
+        send(
+            &mut shell,
+            Topic::Tab(Tab {
+                icon: Some("/tmp/dispatch-1-frame2.png".into()),
+                ..base_tab.clone()
+            }),
+        );
+        assert_eq!(
+            shell.tab_icons.get(&base_tab.key).map(String::as_str),
+            Some("/tmp/dispatch-1-frame2.png")
+        );
+
+        send(&mut shell, Topic::Tab(Tab { icon: None, ..base_tab.clone() }));
+        assert!(!shell.tab_icons.contains_key(&base_tab.key));
+    }
+
     /// sola-river's facts of a window, each to its handler: its rectangle,
     /// the window it belongs to (a dialog), and all of it taken back when
     /// it closes.

@@ -535,13 +535,15 @@ the page.
 
 ## Favicons
 
-Each page's row in the bar shows its favicon (the browser's globe until the
-page has one; an SVG favicon, which CEF's image download does not decode,
-is fetched and drawn to a PNG): the browser writes each page's latest favicon to
-`~/.cache/sola/browser/favicons/` and names it on the page's tab. A web
-app made before its page had a favicon (its icon the globe) takes the
-page's favicon as its icon once one comes, in the bar and the launcher;
-a web app with an icon keeps it.
+Each page's row in the bar shows its favicon — including dynamic `<link rel="icon">`
+updates using `http(s):`, `blob:`, and inline `data:` URLs (raster and SVG) —
+showing the browser's globe (or the web app's saved icon) until the page has
+one. The browser keeps a bounded per-page cache of content-hashed PNGs in
+`~/.cache/sola/browser/favicons/` (avoiding disk churn for looping animated
+favicons) and names the current icon on the page's tab. A web app made before
+its page had a favicon (its icon the globe) adopts the page's favicon as its
+static catalog icon in the launcher once one arrives; each open web app window
+also updates its own row in the tab bar as its page's favicon changes.
 
 ## Light or dark
 

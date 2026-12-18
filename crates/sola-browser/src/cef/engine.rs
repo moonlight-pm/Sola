@@ -537,8 +537,10 @@ struct CefThreadState {
     debug_port: Cell<u16>,
     /// Inspect-element coords to run once the inspector frontend has loaded.
     pending_inspect: Cell<Option<(i32, i32, TabId)>>,
-    /// In-flight `download_image` callbacks, keyed by tab id.
-    pending_favicon: RefCell<std::collections::HashMap<u64, cef::DownloadImageCallback>>,
+    /// In-flight `download_image` callbacks, keyed by `(tab_id, seq)`.
+    pending_favicon: RefCell<std::collections::HashMap<(u64, u64), cef::DownloadImageCallback>>,
+    /// Per-tab favicon URL selection, coalescing, fallback guard, and dedup.
+    favicon_tracker: RefCell<crate::favicon::FaviconTracker>,
     /// Favicon URLs that arrived before `on_after_created` pushed the tab.
     pending_favicon_urls: RefCell<std::collections::HashMap<i32, Vec<String>>>,
 }
@@ -797,6 +799,7 @@ pub(super) fn run_worker(
         debug_port: Cell::new(0),
         pending_inspect: Cell::new(None),
         pending_favicon: RefCell::new(std::collections::HashMap::new()),
+        favicon_tracker: RefCell::new(crate::favicon::FaviconTracker::default()),
         pending_favicon_urls: RefCell::new(std::collections::HashMap::new()),
     });
     CEF_STATE.with(|s| {
@@ -1355,6 +1358,7 @@ cef::wrap_life_span_handler! {
                 }
                 crate::cef::agent::forget_browser(bid);
                 crate::cef::mp3::forget_browser(bid);
+                state.pending_favicon_urls.borrow_mut().remove(&bid);
                 let removed = {
                     let mut tabs = state.tabs.borrow_mut();
                     if let Some(pos) = tabs.iter().position(|t| t.browser_id == bid) {
@@ -1363,6 +1367,9 @@ cef::wrap_life_span_handler! {
                         None
                     }
                 };
+                if let Some(ref tab) = removed {
+                    forget_tab_favicon(&state, tab.id);
+                }
                 let was_active = removed.as_ref().is_some_and(|t| t.id == state.active.get());
                 if was_active {
                     let next = state.tabs.borrow().last().map(|t| t.id);
@@ -1655,6 +1662,14 @@ cef::wrap_display_handler! {
             let Some(browser) = browser else { return };
             let bid = browser.identifier();
             crate::cef::mp3::on_main_frame_navigate(bid, &s);
+            if !crate::profiles::is_external() {
+                if let Some(tab_id) = tab_id_by_browser_id(&state, bid) {
+                    state
+                        .favicon_tracker
+                        .borrow_mut()
+                        .on_navigation(tab_id.0, &s, false);
+                }
+            }
             if set_tab_url_title_by_browser_id(&state, bid, Some(s), None) {
                 mark_snapshot_dirty(&state);
             }
@@ -1813,10 +1828,22 @@ cef::wrap_load_handler! {
 
         fn on_load_start(
             &self,
-            _browser: Option<&mut cef::Browser>,
+            browser: Option<&mut cef::Browser>,
             frame: Option<&mut cef::Frame>,
             _transition_type: cef::TransitionType,
         ) {
+            if let (Some(browser), Some(f)) = (browser.as_ref(), frame.as_ref()) {
+                if f.is_main() != 0 && !crate::profiles::is_external() {
+                    let state = cef_state();
+                    if let Some(tab_id) = tab_id_by_browser_id(&state, browser.identifier()) {
+                        let url = cef_string_userfree_display(&f.url());
+                        state
+                            .favicon_tracker
+                            .borrow_mut()
+                            .on_navigation(tab_id.0, &url, true);
+                    }
+                }
+            }
             inject_page_scripts(frame);
         }
 
@@ -4579,6 +4606,14 @@ fn cef_list_strings(list: &mut cef::CefStringList) -> Vec<String> {
     }
 }
 
+fn forget_tab_favicon(state: &CefThreadState, tab_id: TabId) {
+    state.favicon_tracker.borrow_mut().on_tab_closed(tab_id.0);
+    state
+        .pending_favicon
+        .borrow_mut()
+        .retain(|&(tid, _), _| tid != tab_id.0);
+}
+
 fn start_favicon_download(
     state: &CefThreadState,
     browser: &cef::Browser,
@@ -4592,25 +4627,52 @@ fn start_favicon_download(
         .find(|t| t.id == tab_id)
         .map(|t| t.url.lock().unwrap().clone())
         .unwrap_or_default();
-    let url = crate::util::pick_favicon_url(urls)
-        .map(str::to_string)
-        .or_else(|| crate::util::fallback_favicon_url(&page));
-    let Some(url) = url else {
-        tracing::debug!(?tab_id, "favicon: no downloadable url");
-        return;
-    };
-    request_favicon(state, browser, tab_id, &url);
+    let action = state
+        .favicon_tracker
+        .borrow_mut()
+        .on_urls(tab_id.0, &page, urls, std::time::Instant::now());
+    execute_favicon_action(state, browser, tab_id, action);
 }
 
-fn request_favicon(state: &CefThreadState, browser: &cef::Browser, tab_id: TabId, url: &str) {
+fn execute_favicon_action(
+    state: &CefThreadState,
+    browser: &cef::Browser,
+    tab_id: TabId,
+    action: crate::favicon::FaviconAction,
+) {
+    match action {
+        crate::favicon::FaviconAction::None => {}
+        crate::favicon::FaviconAction::SendPng(png) => {
+            tracing::debug!(?tab_id, png = png.len(), "favicon decoded inline");
+            send_favicon(tab_id, png);
+        }
+        crate::favicon::FaviconAction::Download { seq, url, max_size } => {
+            request_favicon(state, browser, tab_id, seq, &url, max_size);
+        }
+    }
+}
+
+fn request_favicon(
+    state: &CefThreadState,
+    browser: &cef::Browser,
+    tab_id: TabId,
+    seq: u64,
+    url: &str,
+    max_size: u32,
+) {
     use cef::ImplBrowserHost;
     let Some(host) = browser.host() else { return };
-    tracing::info!(?tab_id, %url, "favicon download");
+    if crate::favicon::is_blob_url(url) || crate::favicon::is_data_url(url) {
+        tracing::debug!(?tab_id, seq, max_size, %url, "favicon download");
+    } else {
+        tracing::info!(?tab_id, seq, max_size, %url, "favicon download");
+    }
     let url_c = cef::CefString::from(url);
-    let mut cb = FaviconCallback::new(tab_id.0);
-    // 0 = no pixel cap. 32px skipped many apple-touch / 180px icons.
-    host.download_image(Some(&url_c), 1, 0, 0, Some(&mut cb));
-    state.pending_favicon.borrow_mut().insert(tab_id.0, cb);
+    let mut cb = FaviconCallback::new(tab_id.0, seq, url.to_string());
+    // 0 = no pixel cap (32px skipped many apple-touch / 180px icons);
+    // SVG retry passes 64px so Blink's SVG decoder rasterizes it.
+    host.download_image(Some(&url_c), 1, max_size, 0, Some(&mut cb));
+    state.pending_favicon.borrow_mut().insert((tab_id.0, seq), cb);
 }
 
 fn image_png_bytes(image: &mut cef::Image) -> Option<Vec<u8>> {
@@ -4642,6 +4704,8 @@ fn image_png_bytes(image: &mut cef::Image) -> Option<Vec<u8>> {
 cef::wrap_download_image_callback! {
     pub struct FaviconCallback {
         tab_id: u64,
+        seq: u64,
+        requested_url: String,
     }
 
     impl DownloadImageCallback {
@@ -4652,27 +4716,76 @@ cef::wrap_download_image_callback! {
             image: Option<&mut cef::Image>,
         ) {
             let state = cef_state();
-            state.pending_favicon.borrow_mut().remove(&self.tab_id);
+            state
+                .pending_favicon
+                .borrow_mut()
+                .remove(&(self.tab_id, self.seq));
             let png = image.and_then(image_png_bytes).unwrap_or_default();
-            // CEF decodes rasters only: an SVG favicon is drawn here.
-            let url = image_url.map(|u| u.to_string()).unwrap_or_default();
-            if png.is_empty() && http_status_code == 200 && crate::favicon_svg::is_svg(&url) {
-                if let Some(tx) = state.ipc_events.clone() {
-                    let tab_id = self.tab_id;
-                    crate::favicon_svg::fetch(url, move |png| {
-                        let _ = tx.send(crate::cef::ipc::FromEngine::Favicon { tab_id, png });
-                    });
+            let url = image_url
+                .map(|u| u.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.requested_url.clone());
+            let png_len = png.len();
+            let result = state.favicon_tracker.borrow_mut().on_download_finished(
+                self.tab_id,
+                self.seq,
+                &url,
+                http_status_code,
+                png,
+                std::time::Instant::now(),
+            );
+            if crate::favicon::is_blob_url(&url) || crate::favicon::is_data_url(&url) {
+                tracing::debug!(
+                    tab_id = self.tab_id,
+                    seq = self.seq,
+                    http_status_code,
+                    png = png_len,
+                    "favicon download finished"
+                );
+            } else {
+                tracing::info!(
+                    tab_id = self.tab_id,
+                    seq = self.seq,
+                    http_status_code,
+                    png = png_len,
+                    "favicon download finished"
+                );
+            }
+            if let Some(png) = result.send_png {
+                send_favicon(TabId(self.tab_id), png);
+            }
+            if let Some((retry_seq, retry_url, max_size)) = result.retry_download {
+                let browser = state
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .find(|t| t.id == TabId(self.tab_id))
+                    .map(|t| t.browser.clone());
+                if let Some(browser) = browser {
+                    request_favicon(&state, &browser, TabId(self.tab_id), retry_seq, &retry_url, max_size);
                 }
                 return;
             }
-            tracing::info!(
-                tab_id = self.tab_id,
-                http_status_code,
-                png = png.len(),
-                "favicon download finished"
-            );
-            if !png.is_empty() {
-                send_favicon(TabId(self.tab_id), png);
+            if let Some((svg_url, seq_guard, expected_seq)) = result.fetch_svg {
+                if let Some(tx) = state.ipc_events.clone() {
+                    let tab_id = self.tab_id;
+                    crate::favicon_svg::fetch(svg_url, move |png| {
+                        if seq_guard.load(std::sync::atomic::Ordering::Relaxed) == expected_seq {
+                            let _ = tx.send(crate::cef::ipc::FromEngine::Favicon { tab_id, png });
+                        }
+                    });
+                }
+            }
+            if !matches!(result.next_action, crate::favicon::FaviconAction::None) {
+                let browser = state
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .find(|t| t.id == TabId(self.tab_id))
+                    .map(|t| t.browser.clone());
+                if let Some(browser) = browser {
+                    execute_favicon_action(&state, &browser, TabId(self.tab_id), result.next_action);
+                }
             }
         }
     }
@@ -6204,6 +6317,11 @@ fn close_tab(state: &CefThreadState, id: TabId) {
         };
         tabs.remove(pos)
     };
+    forget_tab_favicon(state, id);
+    state
+        .pending_favicon_urls
+        .borrow_mut()
+        .remove(&removed.browser_id);
     // Ask CEF to actually close the browser. The browser handle
     // will drop with `removed` going out of scope; CEF tears down
     // the renderer process when the last reference is gone.
