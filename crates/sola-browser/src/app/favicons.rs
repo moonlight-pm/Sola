@@ -11,7 +11,8 @@
 //! content-hashed PNG files on disk until the page closes.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sola_bus::topics::Topic;
 
@@ -30,6 +31,27 @@ fn default_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     cache.join("sola/browser/favicons")
+}
+
+/// Write `bytes` to a sibling temporary file and atomically rename it into
+/// `path`, so `sola-shell` can never observe a partially written PNG.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("favicon.png");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Bounded per-page on-disk cache of content-hashed favicon PNGs.
@@ -76,7 +98,7 @@ impl FaviconCache {
 
         if already_tracked {
             if !path.exists() {
-                if let Err(e) = self.ensure_dir().and_then(|()| std::fs::write(&path, png)) {
+                if let Err(e) = self.ensure_dir().and_then(|()| write_atomic(&path, png)) {
                     tracing::warn!(path = %path.display(), error = %e, "page favicon: could not rewrite");
                     return None;
                 }
@@ -92,7 +114,7 @@ impl FaviconCache {
         }
 
         if !path.exists() {
-            if let Err(e) = self.ensure_dir().and_then(|()| std::fs::write(&path, png)) {
+            if let Err(e) = self.ensure_dir().and_then(|()| write_atomic(&path, png)) {
                 tracing::warn!(path = %path.display(), error = %e, "page favicon: could not write");
                 return None;
             }
@@ -402,6 +424,25 @@ mod tests {
         assert_eq!(adopt_clear, None);
         assert_eq!(sent[3], (tab, None));
         assert!(!page_icons.contains_key(&tab));
+
+        cache.clear();
+    }
+
+    #[test]
+    fn write_atomic_persists_bytes_without_leaving_temp_files() {
+        let dir = temp_cache_dir("atomic");
+        let mut cache = FaviconCache::with_dir(dir.clone(), 8);
+        let payload = b"\x89PNG\r\n\x1a\nfake-atomic-payload";
+        let path = cache.write("page-atomic", payload).expect("written");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "expected only final PNG file, got {names:?}");
+        assert!(!names[0].ends_with(".tmp"));
 
         cache.clear();
     }
