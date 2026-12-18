@@ -1,23 +1,34 @@
-//! One authenticated IMAP session. Every operation reconnects and retries
-//! once on a dead connection (or an imap-crate tag-mismatch panic).
+//! One authenticated IMAP session.
+//!
+//! Every operation reconnects and retries once on a dropped connection,
+//! and invalidates the session on any error that can leave unread bytes
+//! on the wire (`imap::Error::Parse`, IO/EOF, or an `imap` panic) so one
+//! unparseable server response can never desync subsequent commands.
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::panic::AssertUnwindSafe;
-use std::sync::Once;
 use std::time::Duration;
 
-use imap::types::Flag;
+use imap::types::{Fetch, Flag, ZeroCopy};
 use sola_bus::topics::MailRule;
 use tracing::{debug, warn};
 
 use super::account::Account;
 use super::boxes::ListedMailbox;
 use super::dest_uid::{DEST_UID_SCAN, MailIdent, parse_copyuid_dest, quote_mailbox};
-use super::parse::{BODY_ITEMS, SUMMARY_ITEMS, parse_body, parse_summary};
+use super::imap_err::{
+    is_connection_error, is_parse_or_panic, is_stream_error, parse_error_snippet, run_caught,
+    user_facing_error,
+};
+use super::parse::{
+    BODY_ITEMS, BODY_ITEMS_NO_FLAGS, SUMMARY_ITEMS, SUMMARY_ITEMS_MINIMAL,
+    SUMMARY_ITEMS_NO_BODYSTRUCTURE, parse_body, parse_summary,
+};
 use super::rules::{imap_search, is_smart};
 use super::types::{Folder, MailId, MessageBody, MessageSummary};
+
+pub use super::imap_err::install_panic_filter;
 
 pub type TlsStream = rustls_connector::TlsStream<TcpStream>;
 type ImapSession = imap::Session<TlsStream>;
@@ -61,31 +72,18 @@ fn connect_tcp(addr: &str) -> anyhow::Result<TcpStream> {
     })
 }
 
-thread_local! {
-    static QUIET_PANIC: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Chain a panic hook that stays silent while an IMAP operation runs
-/// under `catch_unwind` (the panic becomes an error and is logged as
-/// one). Install once, after logging init, so every other panic still
-/// reaches the log hook. Swapping the global hook per call raced across
-/// session threads and could leave panics silenced for good.
-pub fn install_panic_filter() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !QUIET_PANIC.with(Cell::get) {
-                prev(info);
-            }
-        }));
-    });
-}
-
 /// Server extensions this session can lean on.
 #[derive(Debug, Clone, Copy, Default)]
-struct Caps {
-    uidplus: bool,
+pub(crate) struct Caps {
+    pub(crate) uidplus: bool,
+}
+
+/// Snapshot of a selected mailbox's state returned by `SELECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MailboxStamp {
+    exists: u32,
+    uid_validity: Option<u32>,
+    uid_next: Option<u32>,
 }
 
 /// One page of a mailbox, newest first by UID.
@@ -101,40 +99,67 @@ pub struct SmartCounts {
     pub inbox_unread_deduction: u32,
 }
 
-pub struct ImapClient {
-    session: ImapSession,
-    account: Account,
-    caps: Caps,
-    selected: Option<String>,
+/// Opens a fresh authenticated `imap::Session` (TLS in production,
+/// scripted streams in tests).
+pub trait Connector<T: Read + Write> {
+    fn connect(&mut self, account: &Account) -> anyhow::Result<(imap::Session<T>, Caps)>;
 }
 
-impl ImapClient {
+pub struct TlsConnect;
+
+impl Connector<TlsStream> for TlsConnect {
+    fn connect(&mut self, account: &Account) -> anyhow::Result<(ImapSession, Caps)> {
+        new_session(account)
+    }
+}
+
+pub struct ImapClient<T: Read + Write = TlsStream, C = TlsConnect> {
+    session: Option<imap::Session<T>>,
+    connector: C,
+    account: Account,
+    caps: Caps,
+    selected: Option<(String, MailboxStamp)>,
+    /// Mailboxes whose `BODYSTRUCTURE` failed to parse for the current
+    /// [`MailboxStamp`]; skips `BODYSTRUCTURE` on repeated polls until
+    /// the mailbox changes instead of reconnecting every 45 s.
+    bodystructure_fallback: HashMap<String, MailboxStamp>,
+}
+
+impl ImapClient<TlsStream, TlsConnect> {
     /// Connect over TLS and log in.
     pub fn connect(account: &Account) -> anyhow::Result<Self> {
-        let (session, caps) = new_session(account)?;
+        Self::connect_with(account, TlsConnect)
+    }
+}
+
+impl<T: Read + Write, C: Connector<T>> ImapClient<T, C> {
+    pub(crate) fn connect_with(account: &Account, mut connector: C) -> anyhow::Result<Self> {
+        let (session, caps) = connector.connect(account)?;
         debug!(host = account.imap_host.as_str(), "IMAP connected");
         Ok(Self {
-            session,
+            session: Some(session),
+            connector,
             account: account.clone(),
             caps,
             selected: None,
+            bodystructure_fallback: HashMap::new(),
         })
     }
 
     pub fn noop(&mut self) -> anyhow::Result<()> {
-        self.with_reconnect(|s| Ok(s.session.noop()?))
+        self.with_reconnect(|s| Ok(s.session_mut()?.noop()?))
     }
 
     /// CREATE a mailbox (Gmail: a user label).
     pub fn create_mailbox(&mut self, name: &str) -> anyhow::Result<()> {
-        self.with_reconnect(|s| Ok(s.session.create(name)?))
+        self.with_reconnect(|s| Ok(s.session_mut()?.create(name)?))
     }
 
     /// LIST names + attributes. Used to map canonical boxes.
     pub fn list_mailbox_names(&mut self) -> anyhow::Result<Vec<ListedMailbox>> {
         use imap::types::NameAttribute;
         self.with_reconnect(|s| {
-            let mailboxes = s.session.list(None, Some("*"))?;
+            let mailboxes = s.session_mut()?.list(None, Some("*"))?;
             Ok(mailboxes
                 .iter()
                 .map(|mb| ListedMailbox {
@@ -159,10 +184,11 @@ impl ImapClient {
     pub fn status(&mut self, name: &str) -> anyhow::Result<(u32, u32)> {
         use imap::types::{StatusAttribute, UnsolicitedResponse};
         self.with_reconnect(|s| {
+            let session = s.session_mut()?;
             // The imap crate routes STATUS to the unsolicited channel.
-            s.session.status(name, "(MESSAGES UNSEEN)")?;
+            session.status(name, "(MESSAGES UNSEEN)")?;
             let (mut unread, mut total) = (0, 0);
-            while let Ok(resp) = s.session.unsolicited_responses.try_recv() {
+            while let Ok(resp) = session.unsolicited_responses.try_recv() {
                 if let UnsolicitedResponse::Status {
                     mailbox,
                     attributes,
@@ -198,50 +224,41 @@ impl ImapClient {
         exclude: &HashSet<u32>,
     ) -> anyhow::Result<Rows> {
         let id = self.account.id();
-        self.with_reconnect(|s| {
-            let exists = s.select_folder(remote)?;
-            let total = exists.saturating_sub(exclude.len() as u32);
-            let mut end = match before {
-                None => exists,
-                Some(uid) => s.seq_before(uid, exists)?,
-            };
-            let mut rows: Vec<MessageSummary> = Vec::new();
-            let mut window = limit;
-            while end > 0 && rows.len() < limit as usize && limit > 0 {
-                let start = end.saturating_sub(window.saturating_sub(1)).max(1);
-                let fetches = s.session.fetch(format!("{start}:{end}"), SUMMARY_ITEMS)?;
-                rows.extend(
-                    fetches
-                        .iter()
-                        .filter(|f| f.uid.is_some_and(|u| !exclude.contains(&u)))
-                        .filter_map(|f| parse_summary(f, &id, canonical)),
-                );
-                end = start - 1;
-                window = (window * 2).min(MAX_WINDOW);
-            }
-            rows.sort_unstable_by_key(|m| std::cmp::Reverse(m.id.uid));
-            rows.truncate(limit as usize);
-            Ok(Rows { rows, total })
-        })
+        let stamp = self.with_reconnect(|s| s.select_folder(remote))?;
+        let total = stamp.exists.saturating_sub(exclude.len() as u32);
+        let mut end = match before {
+            None => stamp.exists,
+            Some(uid) => self.with_reconnect(|s| {
+                s.ensure_selected(remote)?;
+                s.seq_before(uid, stamp.exists)
+            })?,
+        };
+        let mut rows: Vec<MessageSummary> = Vec::new();
+        let mut window = limit;
+        while end > 0 && rows.len() < limit as usize && limit > 0 {
+            let start = end.saturating_sub(window.saturating_sub(1)).max(1);
+            let fetched =
+                self.fetch_summary_range(remote, canonical, stamp, start, end, &id, exclude)?;
+            rows.extend(fetched);
+            end = start - 1;
+            window = (window * 2).min(MAX_WINDOW);
+        }
+        rows.sort_unstable_by_key(|m| std::cmp::Reverse(m.id.uid));
+        rows.truncate(limit as usize);
+        Ok(Rows { rows, total })
     }
 
     /// INBOX UIDs matched by any smart mailbox rule.
     pub fn smart_uids(&mut self, rules: &[MailRule]) -> anyhow::Result<HashSet<u32>> {
-        self.with_reconnect(|s| {
-            s.ensure_selected("INBOX")?;
-            let mut union = HashSet::new();
-            for rule in rules.iter().filter(|r| is_smart(r)) {
-                let query = imap_search(&rule.conditions);
-                if query.is_empty() {
-                    continue;
-                }
-                match s.session.uid_search(&query) {
-                    Ok(uids) => union.extend(uids),
-                    Err(e) => warn!(rule = rule.name.as_str(), "smart SEARCH failed: {e}"),
-                }
+        let mut union = HashSet::new();
+        for rule in rules.iter().filter(|r| is_smart(r)) {
+            let query = imap_search(&rule.conditions);
+            if query.is_empty() {
+                continue;
             }
-            Ok(union)
-        })
+            union.extend(self.uid_search_best_effort("INBOX", &query, &rule.name));
+        }
+        Ok(union)
     }
 
     /// One smart mailbox (INBOX rows matching `rule`), older than `before`.
@@ -258,19 +275,23 @@ impl ImapClient {
                 total: 0,
             });
         }
-        self.with_reconnect(|s| {
-            s.ensure_selected("INBOX")?;
-            let mut uids: Vec<u32> = s.session.uid_search(&query)?.into_iter().collect();
-            uids.sort_unstable_by(|a, b| b.cmp(a));
-            let total = uids.len() as u32;
-            let page: Vec<u32> = uids
-                .into_iter()
-                .filter(|u| before.is_none_or(|b| *u < b))
-                .take(limit as usize)
-                .collect();
-            let rows = s.fetch_uids(&page, "INBOX")?;
-            Ok(Rows { rows, total })
-        })
+        let mut uids: Vec<u32> = self
+            .with_reconnect(|s| {
+                s.ensure_selected("INBOX")?;
+                Ok(s.session_mut()?.uid_search(&query)?)
+            })?
+            .into_iter()
+            .collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        let total = uids.len() as u32;
+        let page: Vec<u32> = uids
+            .into_iter()
+            .filter(|u| before.is_none_or(|b| *u < b))
+            .take(limit as usize)
+            .collect();
+        let id = self.account.id();
+        let rows = self.fetch_summary_uids("INBOX", "INBOX", &page, &id)?;
+        Ok(Rows { rows, total })
     }
 
     /// Per-rule counts and the INBOX deduction they imply.
@@ -284,41 +305,31 @@ impl ImapClient {
         if smart.is_empty() {
             return Ok(out);
         }
-        self.with_reconnect(|s| {
-            s.ensure_selected("INBOX")?;
-            let mut all: HashSet<u32> = HashSet::new();
-            let mut unseen_all: HashSet<u32> = HashSet::new();
-            out.folders.clear();
-            for rule in &smart {
-                let query = imap_search(&rule.conditions);
-                let (uids, unseen) = if query.is_empty() {
-                    (HashSet::new(), HashSet::new())
-                } else {
-                    let uids = s.session.uid_search(&query).unwrap_or_else(|e| {
-                        warn!(rule = rule.name.as_str(), "smart SEARCH failed: {e}");
-                        HashSet::new()
-                    });
-                    let unseen = s
-                        .session
-                        .uid_search(format!("UNSEEN {query}"))
-                        .unwrap_or_else(|e| {
-                            warn!(rule = rule.name.as_str(), "smart SEARCH UNSEEN failed: {e}");
-                            HashSet::new()
-                        });
-                    (uids, unseen)
-                };
-                out.folders.push(Folder {
-                    name: rule.name.clone(),
-                    total: uids.len() as u32,
-                    unread: unseen.len() as u32,
-                });
-                all.extend(uids);
-                unseen_all.extend(unseen);
-            }
-            out.inbox_total_deduction = all.len() as u32;
-            out.inbox_unread_deduction = unseen_all.len() as u32;
-            Ok(())
-        })?;
+        let mut all: HashSet<u32> = HashSet::new();
+        let mut unseen_all: HashSet<u32> = HashSet::new();
+        for rule in &smart {
+            let query = imap_search(&rule.conditions);
+            let (uids, unseen) = if query.is_empty() {
+                (HashSet::new(), HashSet::new())
+            } else {
+                let uids = self.uid_search_best_effort("INBOX", &query, &rule.name);
+                let unseen = self.uid_search_best_effort(
+                    "INBOX",
+                    &format!("UNSEEN {query}"),
+                    &rule.name,
+                );
+                (uids, unseen)
+            };
+            out.folders.push(Folder {
+                name: rule.name.clone(),
+                total: uids.len() as u32,
+                unread: unseen.len() as u32,
+            });
+            all.extend(uids);
+            unseen_all.extend(unseen);
+        }
+        out.inbox_total_deduction = all.len() as u32;
+        out.inbox_unread_deduction = unseen_all.len() as u32;
         Ok(out)
     }
 
@@ -335,34 +346,49 @@ impl ImapClient {
         let criteria = format!(
             "UNDELETED OR OR OR (SUBJECT \"{safe}\") (FROM \"{safe}\") (TO \"{safe}\") (TEXT \"{safe}\")"
         );
-        self.with_reconnect(|s| {
-            s.ensure_selected(remote)?;
-            let uids = match s.session.uid_search(&criteria) {
-                Ok(uids) => uids,
-                Err(e) => {
-                    // Some servers send unparseable replies for empty results.
-                    warn!(remote, "IMAP SEARCH failed (treating as empty): {e}");
-                    return Ok(Vec::new());
-                }
-            };
-            let mut uids: Vec<u32> = uids.into_iter().collect();
-            uids.sort_unstable_by(|a, b| b.cmp(a));
-            uids.truncate(SEARCH_CAP);
-            s.fetch_uids(&uids, canonical)
-        })
+        let mut uids: Vec<u32> = self
+            .uid_search_best_effort(remote, &criteria, "search")
+            .into_iter()
+            .collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.truncate(SEARCH_CAP);
+        let id = self.account.id();
+        self.fetch_summary_uids(remote, canonical, &uids, &id)
     }
 
     /// The full message for `id`, which lives in `remote`.
     pub fn fetch_body(&mut self, remote: &str, id: &MailId) -> anyhow::Result<MessageBody> {
-        self.with_reconnect(|s| {
-            s.ensure_selected(remote)?;
-            let fetches = s.session.uid_fetch(id.uid.to_string(), BODY_ITEMS)?;
-            let fetch = fetches
-                .iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("the message is no longer on the server"))?;
-            parse_body(fetch, id.clone())
-        })
+        let fetches = match self.fetch_uid_batch(remote, &[id.uid], BODY_ITEMS) {
+            Ok(f) => f,
+            Err(e) if is_parse_or_panic(&e) => {
+                warn!(
+                    host = self.account.imap_host.as_str(),
+                    remote,
+                    uid = id.uid,
+                    wire = parse_error_snippet(&e).as_deref().unwrap_or(""),
+                    "IMAP body FETCH failed to parse; retrying without FLAGS: {e}"
+                );
+                self.fetch_uid_batch(remote, &[id.uid], BODY_ITEMS_NO_FLAGS)
+                    .map_err(|e2| {
+                        if let Some(wire) = parse_error_snippet(&e2) {
+                            warn!(
+                                host = self.account.imap_host.as_str(),
+                                remote,
+                                uid = id.uid,
+                                wire = wire.as_str(),
+                                "IMAP body FETCH without FLAGS failed to parse: {e2}"
+                            );
+                        }
+                        user_facing_error(e2)
+                    })?
+            }
+            Err(e) => return Err(user_facing_error(e)),
+        };
+        let fetch = fetches
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("the message is no longer on the server"))?;
+        parse_body(fetch, id.clone())
     }
 
     /// Add or clear one system flag (`\Seen`, `\Flagged`).
@@ -370,7 +396,7 @@ impl ImapClient {
         let op = if on { "+FLAGS" } else { "-FLAGS" };
         self.with_reconnect(|s| {
             s.ensure_selected(remote)?;
-            s.session
+            s.session_mut()?
                 .uid_store(uid.to_string(), format!("{op} ({flag})"))?;
             Ok(())
         })
@@ -392,37 +418,38 @@ impl ImapClient {
         uid: u32,
         dest: &str,
     ) -> anyhow::Result<Option<u32>> {
-        self.with_reconnect(|s| {
+        // Best-effort: an unparseable ENVELOPE must not block moving/deleting.
+        let ident = self.peek_identity_best_effort(remote, uid);
+        let dest_q = quote_mailbox(dest);
+        let response = self.with_reconnect(|s| {
             s.ensure_selected(remote)?;
-            let ident = s.peek_identity(uid)?;
-            let dest_q = quote_mailbox(dest);
-            let response = match s
-                .session
-                .run_command_and_read_response(format!("UID MOVE {uid} {dest_q}"))
-            {
-                Ok(r) => r,
+            let cmd = format!("UID MOVE {uid} {dest_q}");
+            match s.session_mut()?.run_command_and_read_response(cmd) {
+                Ok(r) => Ok(r),
                 Err(e @ (imap::Error::Bad(_) | imap::Error::No(_))) => {
                     debug!("UID MOVE unavailable ({e}); COPY + expunge");
                     let r = s
-                        .session
+                        .session_mut()?
                         .run_command_and_read_response(format!("UID COPY {uid} {dest_q}"))?;
                     s.expunge_uid(uid)?;
-                    r
+                    Ok(r)
                 }
-                Err(e) => return Err(e.into()),
-            };
-            let mut dest_uid = parse_copyuid_dest(&response);
-            if dest_uid.is_none() {
-                dest_uid = s.find_copied_uid(dest, &ident)?;
+                Err(e) => Err(e.into()),
             }
-            if dest_uid.is_none() {
-                warn!(
-                    uid,
-                    dest, "move succeeded but destination UID was not identified"
-                );
-            }
-            Ok(dest_uid)
-        })
+        })?;
+        let mut dest_uid = parse_copyuid_dest(&response);
+        if dest_uid.is_none()
+            && let Some(ident) = ident.as_ref()
+        {
+            dest_uid = self.find_copied_uid_best_effort(dest, ident);
+        }
+        if dest_uid.is_none() {
+            warn!(
+                uid,
+                dest, "move succeeded but destination UID was not identified"
+            );
+        }
+        Ok(dest_uid)
     }
 
     /// Permanently remove one message (a replaced draft). Without UIDPLUS
@@ -434,7 +461,8 @@ impl ImapClient {
             if s.caps.uidplus {
                 s.expunge_uid(uid)
             } else {
-                s.session.uid_store(uid.to_string(), "+FLAGS (\\Deleted)")?;
+                s.session_mut()?
+                    .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")?;
                 Ok(())
             }
         })
@@ -452,14 +480,15 @@ impl ImapClient {
             // past the socket timeout (that surfaces as EAGAIN / os error 11).
             const BATCH: u32 = 200;
             loop {
-                let mailbox = s.session.select(remote)?;
+                let mailbox = s.session_mut()?.select(remote)?;
                 if mailbox.exists == 0 {
                     break;
                 }
                 let end = mailbox.exists.min(BATCH);
-                s.session.store(format!("1:{end}"), "+FLAGS (\\Deleted)")?;
-                s.session.expunge()?;
-                while s.session.unsolicited_responses.try_recv().is_ok() {}
+                let session = s.session_mut()?;
+                session.store(format!("1:{end}"), "+FLAGS (\\Deleted)")?;
+                session.expunge()?;
+                while session.unsolicited_responses.try_recv().is_ok() {}
             }
             s.selected = None;
             Ok(())
@@ -480,33 +509,310 @@ impl ImapClient {
         message: &[u8],
         flags: &[Flag<'_>],
     ) -> anyhow::Result<()> {
-        self.with_reconnect(|s| Ok(s.session.append_with_flags(remote, message, flags)?))
+        self.with_reconnect(|s| {
+            Ok(s.session_mut()?
+                .append_with_flags(remote, message, flags)?)
+        })
     }
 
-    fn fetch_uids(&mut self, uids: &[u32], canonical: &str) -> anyhow::Result<Vec<MessageSummary>> {
+    // ── Resilient summary fetching ────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_summary_range(
+        &mut self,
+        remote: &str,
+        canonical: &str,
+        stamp: MailboxStamp,
+        start: u32,
+        end: u32,
+        account_id: &str,
+        exclude: &HashSet<u32>,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
+        let skip_bs = self.bodystructure_fallback.get(remote) == Some(&stamp);
+        if !skip_bs {
+            match self.fetch_seq_batch(remote, start, end, SUMMARY_ITEMS) {
+                Ok(Some(fetches)) => {
+                    self.bodystructure_fallback.remove(remote);
+                    return Ok(collect_summaries(&fetches, account_id, canonical, exclude));
+                }
+                Ok(None) => return Ok(Vec::new()),
+                Err(e) if is_parse_or_panic(&e) => {
+                    warn!(
+                        host = self.account.imap_host.as_str(),
+                        remote,
+                        range = format!("{start}:{end}"),
+                        wire = parse_error_snippet(&e).as_deref().unwrap_or(""),
+                        "IMAP summary FETCH failed to parse; retrying without BODYSTRUCTURE: {e}"
+                    );
+                    self.bodystructure_fallback.insert(remote.to_string(), stamp);
+                }
+                Err(e) => return Err(user_facing_error(e)),
+            }
+        }
+        self.fetch_seq_resilient(remote, canonical, start, end, account_id, exclude)
+    }
+
+    fn fetch_seq_resilient(
+        &mut self,
+        remote: &str,
+        canonical: &str,
+        start: u32,
+        end: u32,
+        account_id: &str,
+        exclude: &HashSet<u32>,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
+        match self.fetch_seq_batch(remote, start, end, SUMMARY_ITEMS_NO_BODYSTRUCTURE) {
+            Ok(Some(fetches)) => Ok(collect_summaries(&fetches, account_id, canonical, exclude)),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) if is_parse_or_panic(&e) => {
+                if start < end {
+                    let mid = start + (end - start) / 2;
+                    let mut rows = self.fetch_seq_resilient(
+                        remote, canonical, start, mid, account_id, exclude,
+                    )?;
+                    rows.extend(self.fetch_seq_resilient(
+                        remote,
+                        canonical,
+                        mid + 1,
+                        end,
+                        account_id,
+                        exclude,
+                    )?);
+                    return Ok(rows);
+                }
+                warn!(
+                    host = self.account.imap_host.as_str(),
+                    remote,
+                    seq = start,
+                    wire = parse_error_snippet(&e).as_deref().unwrap_or(""),
+                    "IMAP summary FETCH without BODYSTRUCTURE failed; retrying minimal: {e}"
+                );
+                match self.fetch_seq_batch(remote, start, end, SUMMARY_ITEMS_MINIMAL) {
+                    Ok(Some(fetches)) => {
+                        Ok(collect_summaries(&fetches, account_id, canonical, exclude))
+                    }
+                    Ok(None) => Ok(Vec::new()),
+                    Err(e2) if is_parse_or_panic(&e2) => {
+                        warn!(
+                            host = self.account.imap_host.as_str(),
+                            remote,
+                            seq = start,
+                            wire = parse_error_snippet(&e2).as_deref().unwrap_or(""),
+                            "skipping unparseable IMAP message: {e2}"
+                        );
+                        Ok(Vec::new())
+                    }
+                    Err(e2) => Err(user_facing_error(e2)),
+                }
+            }
+            Err(e) => Err(user_facing_error(e)),
+        }
+    }
+
+    fn fetch_summary_uids(
+        &mut self,
+        remote: &str,
+        canonical: &str,
+        uids: &[u32],
+        account_id: &str,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
+        let empty = HashSet::new();
+        let mut rows = match self.fetch_uid_batch(remote, uids, SUMMARY_ITEMS) {
+            Ok(fetches) => collect_summaries(&fetches, account_id, canonical, &empty),
+            Err(e) if is_parse_or_panic(&e) => {
+                warn!(
+                    host = self.account.imap_host.as_str(),
+                    remote,
+                    count = uids.len(),
+                    wire = parse_error_snippet(&e).as_deref().unwrap_or(""),
+                    "IMAP UID FETCH failed to parse; retrying without BODYSTRUCTURE: {e}"
+                );
+                self.fetch_uid_resilient(remote, canonical, uids, account_id)?
+            }
+            Err(e) => return Err(user_facing_error(e)),
+        };
+        rows.sort_unstable_by_key(|m| std::cmp::Reverse(m.id.uid));
+        Ok(rows)
+    }
+
+    fn fetch_uid_resilient(
+        &mut self,
+        remote: &str,
+        canonical: &str,
+        uids: &[u32],
+        account_id: &str,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let empty = HashSet::new();
+        match self.fetch_uid_batch(remote, uids, SUMMARY_ITEMS_NO_BODYSTRUCTURE) {
+            Ok(fetches) => Ok(collect_summaries(&fetches, account_id, canonical, &empty)),
+            Err(e) if is_parse_or_panic(&e) => {
+                if uids.len() > 1 {
+                    let mid = uids.len() / 2;
+                    let mut rows =
+                        self.fetch_uid_resilient(remote, canonical, &uids[..mid], account_id)?;
+                    rows.extend(self.fetch_uid_resilient(
+                        remote,
+                        canonical,
+                        &uids[mid..],
+                        account_id,
+                    )?);
+                    return Ok(rows);
+                }
+                let uid = uids[0];
+                warn!(
+                    host = self.account.imap_host.as_str(),
+                    remote,
+                    uid,
+                    wire = parse_error_snippet(&e).as_deref().unwrap_or(""),
+                    "IMAP UID FETCH without BODYSTRUCTURE failed; retrying minimal: {e}"
+                );
+                match self.fetch_uid_batch(remote, uids, SUMMARY_ITEMS_MINIMAL) {
+                    Ok(fetches) => Ok(collect_summaries(&fetches, account_id, canonical, &empty)),
+                    Err(e2) if is_parse_or_panic(&e2) => {
+                        warn!(
+                            host = self.account.imap_host.as_str(),
+                            remote,
+                            uid,
+                            wire = parse_error_snippet(&e2).as_deref().unwrap_or(""),
+                            "skipping unparseable IMAP message: {e2}"
+                        );
+                        Ok(Vec::new())
+                    }
+                    Err(e2) => Err(user_facing_error(e2)),
+                }
+            }
+            Err(e) => Err(user_facing_error(e)),
+        }
+    }
+
+    /// Run one sequence-range `FETCH`. Parse errors / panics invalidate
+    /// immediately without retrying the same query (the caller applies
+    /// its fallback); transport drops reconnect and retry once.
+    fn fetch_seq_batch(
+        &mut self,
+        remote: &str,
+        start: u32,
+        end: u32,
+        items: &str,
+    ) -> anyhow::Result<Option<ZeroCopy<Vec<Fetch>>>> {
+        self.run_fetch(|s| {
+            let exists = s.ensure_selected(remote)?.exists;
+            if exists == 0 || start > exists {
+                return Ok(None);
+            }
+            let clamped = end.min(exists);
+            let fetches = s.session_mut()?.fetch(format!("{start}:{clamped}"), items)?;
+            Ok(Some(fetches))
+        })
+    }
+
+    fn fetch_uid_batch(
+        &mut self,
+        remote: &str,
+        uids: &[u32],
+        items: &str,
+    ) -> anyhow::Result<ZeroCopy<Vec<Fetch>>> {
         let set = uids
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let id = self.account.id();
-        let fetches = self.session.uid_fetch(&set, SUMMARY_ITEMS)?;
-        let mut rows: Vec<MessageSummary> = fetches
-            .iter()
-            .filter_map(|f| parse_summary(f, &id, canonical))
-            .collect();
-        rows.sort_unstable_by_key(|m| std::cmp::Reverse(m.id.uid));
-        Ok(rows)
+        self.run_fetch(|s| {
+            s.ensure_selected(remote)?;
+            Ok(s.session_mut()?.uid_fetch(&set, items)?)
+        })
+    }
+
+    fn run_fetch<R>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        if self.session.is_none() {
+            self.reconnect()?;
+        }
+        match run_caught(|| op(self)) {
+            Ok(v) => Ok(v),
+            Err(e) if is_parse_or_panic(&e) => {
+                self.invalidate();
+                Err(e)
+            }
+            Err(e) if is_connection_error(&e) => {
+                self.invalidate();
+                warn!(
+                    host = self.account.imap_host.as_str(),
+                    "IMAP error, reconnecting once: {e}"
+                );
+                self.reconnect()?;
+                let second = run_caught(|| op(self));
+                if let Err(ref e2) = second
+                    && is_stream_error(e2)
+                {
+                    self.invalidate();
+                }
+                second
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────
+
+    /// Best-effort `UID SEARCH` that always invalidates a poisoned stream
+    /// so a server's unparseable search reply never breaks later commands.
+    fn uid_search_best_effort(&mut self, remote: &str, query: &str, label: &str) -> HashSet<u32> {
+        if self.session.is_none()
+            && let Err(e) = self.reconnect()
+        {
+            warn!(
+                host = self.account.imap_host.as_str(),
+                remote,
+                label,
+                "IMAP reconnect before SEARCH failed: {e}"
+            );
+            return HashSet::new();
+        }
+        let result = run_caught(|| {
+            self.ensure_selected(remote)?;
+            Ok(self.session_mut()?.uid_search(query)?)
+        });
+        match result {
+            Ok(uids) => uids,
+            Err(e) => {
+                if is_stream_error(&e) {
+                    self.invalidate();
+                }
+                if let Some(wire) = parse_error_snippet(&e) {
+                    warn!(
+                        host = self.account.imap_host.as_str(),
+                        remote,
+                        label,
+                        wire = wire.as_str(),
+                        "IMAP SEARCH failed (treating as empty): {e}"
+                    );
+                } else {
+                    warn!(
+                        host = self.account.imap_host.as_str(),
+                        remote,
+                        label,
+                        "IMAP SEARCH failed (treating as empty): {e}"
+                    );
+                }
+                HashSet::new()
+            }
+        }
     }
 
     /// Highest sequence number whose UID is below `uid` (the selected
     /// mailbox). `UID FETCH n:*` returns the last message even when `n`
     /// is above every UID, so filter on the UIDs that came back.
     fn seq_before(&mut self, uid: u32, exists: u32) -> anyhow::Result<u32> {
-        let fetches = self.session.uid_fetch(format!("{uid}:*"), "(UID)")?;
+        let fetches = self.session_mut()?.uid_fetch(format!("{uid}:*"), "(UID)")?;
         let first = fetches
             .iter()
             .filter(|f| f.uid.is_some_and(|u| u >= uid))
@@ -516,136 +822,212 @@ impl ImapClient {
     }
 
     fn expunge_uid(&mut self, uid: u32) -> anyhow::Result<()> {
-        self.session
-            .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")?;
-        if self.caps.uidplus {
-            self.session.uid_expunge(uid.to_string())?;
+        let uidplus = self.caps.uidplus;
+        let session = self.session_mut()?;
+        session.uid_store(uid.to_string(), "+FLAGS (\\Deleted)")?;
+        if uidplus {
+            session.uid_expunge(uid.to_string())?;
         } else {
             warn!(uid, "server lacks UIDPLUS; plain EXPUNGE");
-            self.session.expunge()?;
+            session.expunge()?;
         }
         Ok(())
     }
 
-    fn peek_identity(&mut self, uid: u32) -> anyhow::Result<MailIdent> {
-        let fetches = self.session.uid_fetch(uid.to_string(), "(UID ENVELOPE)")?;
-        let fetch = fetches
-            .iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("message UID {uid} not found"))?;
-        MailIdent::from_fetch(fetch).ok_or_else(|| anyhow::anyhow!("no envelope for UID {uid}"))
-    }
-
-    fn find_copied_uid(&mut self, dest: &str, ident: &MailIdent) -> anyhow::Result<Option<u32>> {
-        let exists = self.select_folder(dest)?;
-        if exists == 0 {
-            return Ok(None);
+    fn peek_identity_best_effort(&mut self, remote: &str, uid: u32) -> Option<MailIdent> {
+        if self.session.is_none() && self.reconnect().is_err() {
+            return None;
         }
-        let start = exists.saturating_sub(DEST_UID_SCAN - 1).max(1);
-        let fetches = self
-            .session
-            .fetch(format!("{start}:{exists}"), "(UID ENVELOPE)")?;
-        Ok(fetches
-            .iter()
-            .filter(|f| MailIdent::from_fetch(f).is_some_and(|other| ident.matches(&other)))
-            .filter_map(|f| f.uid)
-            .max())
-    }
-
-    fn ensure_selected(&mut self, folder: &str) -> anyhow::Result<()> {
-        if self.selected.as_deref() != Some(folder) {
-            self.select_folder(folder)?;
+        let result = run_caught(|| {
+            self.ensure_selected(remote)?;
+            let fetches = self
+                .session_mut()?
+                .uid_fetch(uid.to_string(), "(UID ENVELOPE)")?;
+            let fetch = fetches
+                .iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("message UID {uid} not found"))?;
+            MailIdent::from_fetch(fetch).ok_or_else(|| anyhow::anyhow!("no envelope for UID {uid}"))
+        });
+        match result {
+            Ok(ident) => Some(ident),
+            Err(e) => {
+                if is_stream_error(&e) {
+                    self.invalidate();
+                }
+                debug!(
+                    host = self.account.imap_host.as_str(),
+                    remote,
+                    uid,
+                    "skipping pre-move ENVELOPE peek: {e}"
+                );
+                None
+            }
         }
-        Ok(())
     }
 
-    /// Always `SELECT` so `EXISTS` is current. Returns the exists count.
-    fn select_folder(&mut self, folder: &str) -> anyhow::Result<u32> {
-        let mailbox = self.session.select(folder)?;
-        while self.session.unsolicited_responses.try_recv().is_ok() {}
-        self.selected = Some(folder.to_string());
-        Ok(mailbox.exists)
+    fn find_copied_uid_best_effort(&mut self, dest: &str, ident: &MailIdent) -> Option<u32> {
+        if self.session.is_none() && self.reconnect().is_err() {
+            return None;
+        }
+        let result = run_caught(|| {
+            let exists = self.select_folder(dest)?.exists;
+            if exists == 0 {
+                return Ok(None);
+            }
+            let start = exists.saturating_sub(DEST_UID_SCAN - 1).max(1);
+            let fetches = self
+                .session_mut()?
+                .fetch(format!("{start}:{exists}"), "(UID ENVELOPE)")?;
+            Ok(fetches
+                .iter()
+                .filter(|f| MailIdent::from_fetch(f).is_some_and(|other| ident.matches(&other)))
+                .filter_map(|f| f.uid)
+                .max())
+        });
+        match result {
+            Ok(uid) => uid,
+            Err(e) => {
+                if is_stream_error(&e) {
+                    self.invalidate();
+                }
+                debug!(
+                    host = self.account.imap_host.as_str(),
+                    dest, "post-move destination UID scan failed: {e}"
+                );
+                None
+            }
+        }
+    }
+
+    fn ensure_selected(&mut self, folder: &str) -> anyhow::Result<MailboxStamp> {
+        if self.session.is_some()
+            && let Some((name, stamp)) = &self.selected
+            && name == folder
+        {
+            return Ok(*stamp);
+        }
+        self.select_folder(folder)
+    }
+
+    /// Always `SELECT` so `EXISTS` is current. Returns the mailbox stamp.
+    fn select_folder(&mut self, folder: &str) -> anyhow::Result<MailboxStamp> {
+        let session = self.session_mut()?;
+        let mailbox = session.select(folder)?;
+        while session.unsolicited_responses.try_recv().is_ok() {}
+        let stamp = MailboxStamp {
+            exists: mailbox.exists,
+            uid_validity: mailbox.uid_validity,
+            uid_next: mailbox.uid_next,
+        };
+        self.selected = Some((folder.to_string(), stamp));
+        Ok(stamp)
+    }
+
+    fn invalidate(&mut self) {
+        self.session = None;
+        self.selected = None;
     }
 
     fn reconnect(&mut self) -> anyhow::Result<()> {
+        self.invalidate();
         debug!(host = self.account.imap_host.as_str(), "IMAP reconnecting");
-        let (session, caps) = new_session(&self.account)?;
-        self.session = session;
+        let (session, caps) = self.connector.connect(&self.account)?;
+        self.session = Some(session);
         self.caps = caps;
-        self.selected = None;
         Ok(())
     }
 
-    /// Run an operation, reconnecting and retrying once on connection
-    /// errors. Panics (imap crate tag assertions) count as connection
-    /// errors: they leave the session corrupt.
-    fn with_reconnect<T>(
+    fn session_mut(&mut self) -> anyhow::Result<&mut imap::Session<T>> {
+        if self.session.is_none() {
+            self.reconnect()?;
+        }
+        Ok(self.session.as_mut().expect("session just connected"))
+    }
+
+    /// Run an operation, reconnecting and retrying once on stream errors
+    /// (transport drops, parse errors, and `imap` tag panics). Any stream
+    /// error — including on the retry — invalidates the session so the
+    /// next command never reads stale bytes left on the wire.
+    fn with_reconnect<R>(
         &mut self,
-        mut op: impl FnMut(&mut Self) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        mut op: impl FnMut(&mut Self) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        if self.session.is_none() {
+            self.reconnect()?;
+        }
         match run_caught(|| op(self)) {
-            Err(e) if is_connection_error(&e) => {
-                warn!(
-                    host = self.account.imap_host.as_str(),
-                    "IMAP error, reconnecting once: {e}"
-                );
+            Ok(v) => Ok(v),
+            Err(e) if is_stream_error(&e) => {
+                self.invalidate();
+                if let Some(wire) = parse_error_snippet(&e) {
+                    warn!(
+                        host = self.account.imap_host.as_str(),
+                        wire = wire.as_str(),
+                        "IMAP parse error, reconnecting once: {e}"
+                    );
+                } else {
+                    warn!(
+                        host = self.account.imap_host.as_str(),
+                        "IMAP error, reconnecting once: {e}"
+                    );
+                }
                 self.reconnect()?;
-                run_caught(|| op(self))
+                let second = run_caught(|| op(self));
+                if let Err(ref e2) = second
+                    && is_stream_error(e2)
+                {
+                    if let Some(wire) = parse_error_snippet(e2) {
+                        warn!(
+                            host = self.account.imap_host.as_str(),
+                            wire = wire.as_str(),
+                            "IMAP parse error persisted after reconnect: {e2}"
+                        );
+                    }
+                    self.invalidate();
+                }
+                second.map_err(user_facing_error)
             }
-            other => other,
+            Err(e) => Err(user_facing_error(e)),
         }
     }
 }
 
+fn collect_summaries(
+    fetches: &ZeroCopy<Vec<Fetch>>,
+    account_id: &str,
+    canonical: &str,
+    exclude: &HashSet<u32>,
+) -> Vec<MessageSummary> {
+    fetches
+        .iter()
+        .filter(|f| f.uid.is_some_and(|u| !exclude.contains(&u)))
+        .filter_map(|f| parse_summary(f, account_id, canonical))
+        .collect()
+}
+
 fn new_session(account: &Account) -> anyhow::Result<(ImapSession, Caps)> {
     let tls = open_tls(account)?;
-    let mut session = imap::Client::new(tls)
+    let mut client = imap::Client::new(tls);
+    client
+        .read_greeting()
+        .map_err(|e| anyhow::anyhow!("greeting failed: {e}"))?;
+    let mut session = client
         .login(&account.username, &account.password)
         .map_err(|(e, _)| anyhow::anyhow!("login failed: {e}"))?;
     let caps = match session.capabilities() {
         Ok(c) => Caps {
             uidplus: c.has_str("UIDPLUS"),
         },
-        Err(e) => {
+        Err(e @ (imap::Error::Bad(_) | imap::Error::No(_))) => {
             warn!(host = account.imap_host.as_str(), "CAPABILITY failed: {e}");
             Caps::default()
         }
+        Err(e) => return Err(anyhow::anyhow!("CAPABILITY failed: {e}")),
     };
     Ok((session, caps))
 }
 
-fn run_caught<T>(op: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    QUIET_PANIC.with(|q| q.set(true));
-    let result = std::panic::catch_unwind(AssertUnwindSafe(op));
-    QUIET_PANIC.with(|q| q.set(false));
-    result.unwrap_or_else(|panic| {
-        let msg = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
-            .unwrap_or_else(|| "session desynced (tag mismatch)".into());
-        Err(anyhow::anyhow!("imap panic: {msg}"))
-    })
-}
-
-/// Worth one reconnect + retry.
-fn is_connection_error(err: &anyhow::Error) -> bool {
-    if let Some(imap_err) = err.downcast_ref::<imap::Error>() {
-        return matches!(imap_err, imap::Error::ConnectionLost | imap::Error::Io(_));
-    }
-    let msg = err.to_string().to_lowercase();
-    [
-        "imap panic",
-        "broken pipe",
-        "connection reset",
-        "connection closed",
-        "unexpected eof",
-        "timed out",
-        "not connected",
-        "temporarily unavailable",
-        "os error 11",
-        "would block",
-    ]
-    .iter()
-    .any(|needle| msg.contains(needle))
-}
+#[cfg(test)]
+#[path = "imap_tests.rs"]
+mod tests;

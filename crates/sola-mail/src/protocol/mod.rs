@@ -9,6 +9,7 @@ pub mod from;
 pub mod html;
 pub mod idle;
 pub mod imap;
+pub mod imap_err;
 pub mod parse;
 pub mod picture;
 pub mod recipients;

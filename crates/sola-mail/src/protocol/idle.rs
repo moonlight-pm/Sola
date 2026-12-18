@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 
 use super::account::Account;
 use super::imap::{TlsStream, open_tls};
+use super::imap_err::{parse_error_snippet, run_caught};
 
 /// Re-SELECT at least this often even when the server stays quiet: some
 /// servers never push EXPUNGE for another session's MOVE.
@@ -106,12 +107,20 @@ where
         .spawn(move || {
             let mut first = true;
             while !flag.load(Ordering::Relaxed) {
-                let result = run(&account, &on_change, &flag, &sock, first);
+                let result = run_caught(|| run(&account, &on_change, &flag, &sock, first));
                 if flag.load(Ordering::Relaxed) {
                     break;
                 }
                 if let Err(e) = result {
-                    warn!(account = id.as_str(), "IDLE: {e}; reconnecting in 10s");
+                    if let Some(wire) = parse_error_snippet(&e) {
+                        warn!(
+                            account = id.as_str(),
+                            wire = wire.as_str(),
+                            "IDLE: {e}; reconnecting in 10s"
+                        );
+                    } else {
+                        warn!(account = id.as_str(), "IDLE: {e}; reconnecting in 10s");
+                    }
                 }
                 first = false;
                 let mut waited = Duration::ZERO;
@@ -139,7 +148,11 @@ fn run<F: Fn(IdleChange)>(
 ) -> anyhow::Result<()> {
     let tls = open_tls(account)?;
     *socket.lock().unwrap_or_else(|e| e.into_inner()) = tls.sock.try_clone().ok();
-    let mut session = imap::Client::new(IdleTlsStream(tls))
+    let mut client = imap::Client::new(IdleTlsStream(tls));
+    client
+        .read_greeting()
+        .map_err(|e| anyhow::anyhow!("greeting failed: {e}"))?;
+    let mut session = client
         .login(&account.username, &account.password)
         .map_err(|(e, _)| anyhow::anyhow!("login failed: {e}"))?;
 

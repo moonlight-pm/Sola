@@ -16,7 +16,21 @@ use super::types::{LetterImage, MailId, MessageBody, MessageSummary};
 pub const SUMMARY_ITEMS: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE \
      BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)])";
 
+/// Fallback when a message's `BODYSTRUCTURE` fails to parse in `imap-proto`
+/// (omits the list paperclip; every other row field stays intact).
+pub const SUMMARY_ITEMS_NO_BODYSTRUCTURE: &str = "(UID FLAGS INTERNALDATE \
+     BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)])";
+
+/// Last-resort single-message summary fetch (drops `BODYSTRUCTURE`, `FLAGS`,
+/// and `INTERNALDATE`, which can fail or panic in `imap-proto`).
+pub const SUMMARY_ITEMS_MINIMAL: &str = "(UID \
+     BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)])";
+
 pub const BODY_ITEMS: &str = "(UID FLAGS BODY.PEEK[])";
+
+/// Fallback when a message's `FLAGS` fail to parse (body parsing only
+/// reads `BODY[]`).
+pub const BODY_ITEMS_NO_FLAGS: &str = "(UID BODY.PEEK[])";
 
 /// One list row. `None` for soft-deleted (`\Deleted`) messages.
 pub fn parse_summary(fetch: &Fetch, account: &str, folder: &str) -> Option<MessageSummary> {
