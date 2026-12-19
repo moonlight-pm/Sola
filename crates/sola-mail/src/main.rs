@@ -58,6 +58,7 @@ fn main() -> iced::Result {
                 MenuItem::Divider,
                 item("select_all", "Select All", Some(KeyCode::A.meta())),
                 item("copy_message", "Copy Message", None),
+                item("copy_raw", "Copy Raw Email", None),
                 MenuItem::Divider,
                 item("find", "Search Mail", Some(KeyCode::F.meta())),
             ],

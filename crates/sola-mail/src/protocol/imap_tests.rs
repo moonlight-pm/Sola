@@ -227,6 +227,10 @@ fn bad_bodystructure_falls_back_and_does_not_poison_status_or_open() {
         .expect("fetch_body");
     assert_eq!(body.subject, "Second");
     assert!(body.text.contains("Hello world"));
+    assert_eq!(
+        body.raw_text(),
+        "From: Bob <b@x.com>\r\nTo: j@m.pm\r\nSubject: Second\r\nDate: Mon, 14 Dec 2026 19:09:00 +0000\r\n\r\nHello world\r\n"
+    );
     client
         .set_flag("INBOX", 1729, "\\Seen", true)
         .expect("set_flag");

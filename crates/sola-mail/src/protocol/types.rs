@@ -120,6 +120,8 @@ pub struct MessageBody {
     pub date: i64,
     /// The text/plain part (drafts reopen from it).
     pub text: String,
+    /// Full raw RFC 5322 message (`BODY[]`) as received from IMAP.
+    pub raw: Arc<[u8]>,
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -157,11 +159,44 @@ impl MessageBody {
     pub fn display_text(&self) -> String {
         sola_kit::components::prose::flatten(&self.blocks)
     }
+
+    /// Full raw RFC 5322 message as UTF-8 text (lossy only for non-UTF-8
+    /// 8-bit octets).
+    pub fn raw_text(&self) -> String {
+        String::from_utf8_lossy(&self.raw).into_owned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_text_preserves_headers_and_handles_non_utf8() {
+        let raw_bytes: Vec<u8> = b"Received: by mx.example.com\r\nFrom: a@x.com\r\nSubject: Hi\r\n\r\nCaf\xe9\r\n".to_vec();
+        let body = MessageBody {
+            id: MailId::new("me@x.com", "INBOX", 1),
+            from: "a@x.com".into(),
+            reply_to: Vec::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: "Hi".into(),
+            date: 0,
+            text: String::new(),
+            raw: Arc::from(raw_bytes),
+            message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            attachments: Vec::new(),
+            blocks: Vec::new(),
+            images: Vec::new(),
+            remote_images: Vec::new(),
+        };
+        assert_eq!(
+            body.raw_text(),
+            "Received: by mx.example.com\r\nFrom: a@x.com\r\nSubject: Hi\r\n\r\nCaf\u{FFFD}\r\n"
+        );
+    }
 
     #[test]
     fn inbox_label_is_title_case() {

@@ -4,6 +4,8 @@
 //! charsets decode. IMAP `ENVELOPE` strings are raw header bytes
 //! (`=?UTF-8?B?…?=`), so the list does not use them.
 
+use std::sync::Arc;
+
 use imap::types::{Fetch, Flag};
 use mail_parser::{Addr, Address, HeaderValue, MessageParser};
 
@@ -107,6 +109,7 @@ pub fn parse_body(fetch: &Fetch, id: MailId) -> anyhow::Result<MessageBody> {
             .map(|d| d.to_timestamp())
             .unwrap_or(0),
         text,
+        raw: Arc::from(raw),
         message_id: parsed.message_id().map(str::to_string),
         in_reply_to: text_list(parsed.in_reply_to()).into_iter().next(),
         references: text_list(parsed.references()),

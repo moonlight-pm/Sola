@@ -72,6 +72,29 @@ impl App {
         }
     }
 
+    pub(super) fn copy_raw(&mut self) -> Task<Msg> {
+        let Some(raw) = self
+            .reader
+            .body()
+            .map(crate::protocol::MessageBody::raw_text)
+            .filter(|t| !t.is_empty())
+        else {
+            return Task::none();
+        };
+        self.raw_copy_gen += 1;
+        let generation = self.raw_copy_gen;
+        if let Some(letter) = self.reader.letter_mut() {
+            letter.raw_copied = Some(generation);
+        }
+        Task::batch([
+            iced::clipboard::write(raw),
+            Task::perform(
+                async move { tokio::time::sleep(super::COPY_FLASH).await },
+                move |()| Msg::CopyRawFlashDone { generation },
+            ),
+        ])
+    }
+
     fn edit_copy(&self) -> Task<Msg> {
         if let Some(c) = &self.compose {
             let t = c

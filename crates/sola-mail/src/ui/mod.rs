@@ -57,6 +57,8 @@ const PAGE: u32 = 50;
 const REFRESH_MAX: u32 = 150;
 /// Undo / status toast stays long enough to click Undo, then leaves.
 const TOAST_TTL: Duration = Duration::from_secs(5);
+/// How long the Copy raw email icon shows a check mark after copying.
+pub(super) const COPY_FLASH: Duration = Duration::from_millis(1200);
 /// Wait for rapid deletes to settle before fetching the next body.
 const SETTLE_SELECT: Duration = Duration::from_millis(120);
 /// Safety net when IDLE stays quiet (another client's expunge, other boxes).
@@ -116,6 +118,11 @@ pub enum Msg {
     /// Visible letter selection (None = caret / cleared).
     BodySelect(Option<String>),
     CopyBody,
+    CopyRaw,
+    /// Clear the Copy raw email check flash; ignored if a newer copy superseded it.
+    CopyRawFlashDone {
+        generation: u64,
+    },
     RetryBody,
     /// Fetch the open letter's pictures from the web.
     LoadImages,
@@ -206,6 +213,9 @@ pub struct App {
     toast: Option<Toast>,
     /// Bumped on every toast so a late expiry cannot hide a newer one.
     toast_gen: u64,
+    /// Bumped on every raw-email copy so a stale check-flash timer cannot
+    /// clear a newer copy's feedback.
+    raw_copy_gen: u64,
     /// Mailbox waiting on "Erase every message?".
     confirm: Option<String>,
     picker: Option<(PickerKind, FilePicker)>,
@@ -270,6 +280,7 @@ impl App {
             flags: PendingFlags::default(),
             toast: None,
             toast_gen: 0,
+            raw_copy_gen: 0,
             confirm: None,
             picker: None,
             last_picker_dir: None,
@@ -425,6 +436,14 @@ impl App {
                 }
             }
             Msg::CopyBody => return self.copy_letter(),
+            Msg::CopyRaw => return self.copy_raw(),
+            Msg::CopyRawFlashDone { generation } => {
+                if let Some(letter) = self.reader.letter_mut()
+                    && letter.raw_copied == Some(generation)
+                {
+                    letter.raw_copied = None;
+                }
+            }
             Msg::RetryBody => {
                 if let Some(id) = self.selected.clone() {
                     self.reader = Reader::Loading;
@@ -631,6 +650,7 @@ impl App {
             "inbox" => Msg::MoveSelected("INBOX".into()),
             "undo_move" => Msg::Undo,
             "copy_message" => Msg::CopyBody,
+            "copy_raw" => Msg::CopyRaw,
             "empty_junk" => Msg::AskErase("Junk".into()),
             "empty_trash" => Msg::AskErase("Trash".into()),
             other if other.starts_with("box:") => {
@@ -1770,6 +1790,7 @@ mod tests {
             flags: PendingFlags::default(),
             toast: None,
             toast_gen: 0,
+            raw_copy_gen: 0,
             confirm: None,
             picker: None,
             last_picker_dir: None,
@@ -1882,6 +1903,9 @@ mod tests {
                 subject: "Unread message".into(),
                 date: 1000,
                 text: "hello".into(),
+                raw: Arc::from(
+                    &b"From: Sender <s@example.com>\r\nSubject: Unread message\r\n\r\nhello\r\n"[..],
+                ),
                 message_id: None,
                 in_reply_to: None,
                 references: Vec::new(),
@@ -1945,5 +1969,88 @@ mod tests {
             tree.diff(&app.view());
             assert_kept(&tree, "closing file picker");
         }
+    }
+
+    #[test]
+    fn copy_raw_flashes_check_and_ignores_stale_expiry() {
+        let mut app = test_app(1);
+        let id = app.list.rows[0].id.clone();
+        app.selected = Some(id.clone());
+
+        // No letter open: no-op.
+        let _ = app.update(Msg::CopyRaw);
+        assert_eq!(app.raw_copy_gen, 0);
+
+        // Open a letter with raw RFC 5322 source.
+        app.reader = Reader::Open(Box::new(Letter::new(crate::protocol::MessageBody {
+            id: id.clone(),
+            from: "Sender <s@example.com>".into(),
+            reply_to: Vec::new(),
+            to: vec!["a@example.com".into()],
+            cc: Vec::new(),
+            subject: "Raw test".into(),
+            date: 1000,
+            text: "hello".into(),
+            raw: Arc::from(
+                &b"Received: from mx.test\r\nFrom: Sender <s@example.com>\r\nSubject: Raw test\r\n\r\nhello\r\n"[..],
+            ),
+            message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            attachments: Vec::new(),
+            blocks: Vec::new(),
+            images: Vec::new(),
+            remote_images: Vec::new(),
+        })));
+        let mut tree = Tree::new(&app.view());
+        let before_scrolls = scroll_ptrs(&tree);
+
+        let _ = app.update(Msg::CopyRaw);
+        assert_eq!(app.raw_copy_gen, 1);
+        assert_eq!(app.reader.letter().unwrap().raw_copied, Some(1));
+        tree.diff(&app.view());
+        assert_eq!(scroll_ptrs(&tree), before_scrolls);
+
+        // Second click supersedes generation 1; stale expiry must not clear it.
+        let _ = app.update(Msg::CopyRaw);
+        assert_eq!(app.raw_copy_gen, 2);
+        assert_eq!(app.reader.letter().unwrap().raw_copied, Some(2));
+
+        let _ = app.update(Msg::CopyRawFlashDone { generation: 1 });
+        assert_eq!(app.reader.letter().unwrap().raw_copied, Some(2));
+
+        let _ = app.update(Msg::CopyRawFlashDone { generation: 2 });
+        assert_eq!(app.reader.letter().unwrap().raw_copied, None);
+        tree.diff(&app.view());
+        assert_eq!(scroll_ptrs(&tree), before_scrolls);
+    }
+
+    #[test]
+    fn copy_raw_does_nothing_when_raw_is_empty() {
+        let mut app = test_app(1);
+        let id = app.list.rows[0].id.clone();
+        app.selected = Some(id.clone());
+        app.reader = Reader::Open(Box::new(Letter::new(crate::protocol::MessageBody {
+            id,
+            from: "Sender <s@example.com>".into(),
+            reply_to: Vec::new(),
+            to: vec!["a@example.com".into()],
+            cc: Vec::new(),
+            subject: "Empty raw".into(),
+            date: 1000,
+            text: "hello".into(),
+            raw: Arc::from(&b""[..]),
+            message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            attachments: Vec::new(),
+            blocks: Vec::new(),
+            images: Vec::new(),
+            remote_images: Vec::new(),
+        })));
+
+        let _ = app.update(Msg::CopyRaw);
+        assert_eq!(app.raw_copy_gen, 0);
+        assert_eq!(app.reader.letter().unwrap().raw_copied, None);
     }
 }

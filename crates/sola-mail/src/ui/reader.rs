@@ -46,6 +46,8 @@ pub struct Letter {
     /// once asked for).
     pub images: ProseImages,
     pub web: Web,
+    /// Active "copied raw email" check flash generation on the toolbar button.
+    pub raw_copied: Option<u64>,
 }
 
 /// The letter's pictures from the web.
@@ -76,6 +78,7 @@ impl Letter {
             select_all: 0,
             images: std::sync::Arc::new(images),
             web,
+            raw_copied: None,
         }
     }
 
@@ -151,7 +154,7 @@ impl App {
         let row_msg = self.list.rows.iter().find(|m| m.id == body.id);
         let mut col = column![
             self.letter_header(body),
-            container(self.letter_actions(body, row_msg)).padding(Padding {
+            container(self.letter_actions(letter, row_msg)).padding(Padding {
                 top: 14.0,
                 right: 0.0,
                 bottom: 18.0,
@@ -236,13 +239,14 @@ impl App {
     }
 
     /// Next's `.acts`: Reply first and filled, Reply All and Forward; the
-    /// moves out of this mailbox; read and flag at the right. In Drafts,
-    /// Edit Draft takes the replies' place.
+    /// moves out of this mailbox; read, flag, and copy raw email at the right.
+    /// In Drafts, Edit Draft takes the replies' place.
     fn letter_actions(
         &self,
-        body: &MessageBody,
+        letter: &Letter,
         row_msg: Option<&MessageSummary>,
     ) -> Element<'static, Msg> {
+        let body = &letter.body;
         let folder = body.id.folder.as_str();
         let mut bar = row![].spacing(SPACE_SM).align_y(Alignment::Center);
         if folder == "Drafts" {
@@ -298,6 +302,20 @@ impl App {
                     Some(Msg::ToggleFlag),
                 ));
         }
+        let has_raw = !body.raw.is_empty();
+        bar = bar.push(if letter.raw_copied.is_some() {
+            tool(
+                "lucide/check",
+                "Raw email copied",
+                has_raw.then_some(Msg::CopyRaw),
+            )
+        } else {
+            tool(
+                "lucide/file-code",
+                "Copy raw email",
+                has_raw.then_some(Msg::CopyRaw),
+            )
+        });
         bar.width(Length::Fill).into()
     }
 }

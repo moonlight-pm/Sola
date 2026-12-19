@@ -71,7 +71,8 @@ mailbox and its unread (`Inbox · 12 unread`), or the search.
   date and time on one line, then who else it went to. Under that:
   **Reply**, **Reply All**, **Forward**; Archive, Junk, and Trash (and
   **Move to Inbox** in Junk, Trash, and Archive) as icons; Mark as read or
-  unread and Flag at the right. In Drafts, **Edit Draft** takes the
+  unread, Flag, and **Copy raw email** (the full raw RFC 5322 message) at
+  the right. In Drafts, **Edit Draft** takes the
   replies' place. Links open in Browser; right-click one for **Open
   Link** and **Copy Link**, and anywhere in the letter for **Copy** (the
   selection) and **Select All**. Attached files have **Open** and
@@ -95,7 +96,9 @@ mailbox and its unread (`Inbox · 12 unread`), or the search.
   Enter. It searches Inbox, Sent, Archive, and Drafts on every account
   (plus Junk or Trash when that mailbox is open), up to 200 matches.
   Escape (twice if the field has focus) or **×** clears it.
-- **Copy Message** (Edit menu) copies the open letter.
+- **Copy Message** (Edit menu) copies the open letter; **Copy Raw Email**
+  (Edit menu, or the icon to the right of Flag) copies the full raw
+  RFC 5322 email.
 
 While Mail runs, the top row shows a mail badge with Inbox's unread
 count; click it to bring Mail forward (see [the shell](sola-shell.md)).
@@ -114,7 +117,7 @@ These keys do nothing while you are typing in a field.
 | Menu | Items |
 |---|---|
 | Mail | Get New Mail (⌘⇧N), Close Window (⌘W), Quit Mail (⌘Q) |
-| Edit | Undo, Redo (⌘Z / ⌘⇧Z), Cut, Copy, Paste, Select All (⌘X / ⌘C / ⌘V / ⌘A), Copy Message, Search Mail (⌘F) |
+| Edit | Undo, Redo (⌘Z / ⌘⇧Z), Cut, Copy, Paste, Select All (⌘X / ⌘C / ⌘V / ⌘A), Copy Message, Copy Raw Email, Search Mail (⌘F) |
 | Mailbox | Inbox, Sent, Drafts, Archive, Junk, Trash, Erase Junk Mail…, Erase Deleted Items… |
 | Message | New Message (⌘N), Save Draft (⌘S), Attach Files… (⌘⇧A), Reply (⌘R), Reply All (⌘⇧R), Forward (⌘⇧F), Mark as Read / Unread (⌘⇧U), Flag / Unflag (⌘⇧L), Archive, Move to Inbox, Move to Junk, Delete, Undo Move |
 | View | Next Message, Previous Message |

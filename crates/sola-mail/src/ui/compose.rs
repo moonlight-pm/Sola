@@ -687,6 +687,8 @@ fn attachment_list(atts: &[MailAttachment]) -> Element<'static, Msg> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn letter() -> MessageBody {
@@ -699,6 +701,7 @@ mod tests {
             subject: "Plans".into(),
             date: 0,
             text: String::new(),
+            raw: Arc::from(&b""[..]),
             message_id: Some("m1@a.com".into()),
             in_reply_to: None,
             references: vec!["<root@a.com>".into()],

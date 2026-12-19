@@ -26,6 +26,8 @@ const ICONS: &[&str] = &[
     "lucide/mail",
     "lucide/mail-open",
     "lucide/flag",
+    "lucide/file-code",
+    "lucide/check",
     "lucide/copy",
     "lucide/undo-2",
     "lucide/x",
