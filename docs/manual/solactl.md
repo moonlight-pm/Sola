@@ -30,7 +30,7 @@ solactl browser [METHOD [ARGS…]]
 solactl bots [METHOD [ARGS…]]
 solactl design [METHOD [ARGS…]]
 solactl vault [status|lock|sync|open [-i ID]]
-solactl mail send -t ADDRS -s SUBJECT (-b TEXT | --body-file PATH) [-c ADDRS] [-f FROM] [-a PATH]…
+solactl mail [mailboxes|list|search|read|download|send] [ARGS…]
 solactl OWNER [METHOD [ARGS…]]       # any live owner, by owner or app id
 solactl mcp [--owner OWNER]…
 solactl logs [APP] [-f]
@@ -208,7 +208,7 @@ and `~/…` expand, and a relative path is taken from **your** working
 directory, not the owner's. They are `projects` `--path` and
 `--prompt-file`; `browser` `--file` and screenshot `--path`; `design`
 `--path`, `--canvas`, and `--out`; `mail send` `--body-file` and
-`--attach`; and the compositor's screenshot
+`--attach`; `mail download` `--out`; and the compositor's screenshot
 `--output` when you reach it by app id (`solactl sola-river screenshot`).
 Other arguments are sent as typed.
 
@@ -1155,6 +1155,11 @@ running`; `solactl desk launch sola-mail` starts it.
 
 ```text
 solactl mail                                   # list methods
+solactl mail mailboxes [--refresh]
+solactl mail list [-m MAILBOX] [-a ACCOUNT] [-n LIMIT] [-u] [--before UID]
+solactl mail search QUERY [-m MAILBOX|all] [-a ACCOUNT] [-n LIMIT]
+solactl mail read [-i ID] [--raw] [--html] [--mark-read]
+solactl mail download [-i ID] [--index N | --name FILE] [-o PATH] [-f]
 solactl mail send --to ADDRS --subject TEXT --body TEXT
 solactl mail send ADDRS TEXT --body-file note.txt -a report.pdf -a chart.png
 solactl mail send -t 'Jane Doe <jane@example.com>' -c bob@example.com \
@@ -1163,8 +1168,43 @@ solactl mail send -t 'Jane Doe <jane@example.com>' -c bob@example.com \
 
 | Method | Does | Reply |
 |---|---|---|
+| `mailboxes` | Connected accounts, mailbox counts (canonical + smart), and the selected message id in Mail. `--refresh` checks IMAP now (deadline 30 s) | `{"accounts", "mailboxes", "smart", "selected"}` |
+| `list` | Lists messages in a mailbox, newest first across connected accounts (deadline 60 s) | `{"mailbox", "total", "messages", "failed_accounts"}` |
+| `search` | Searches messages by subject, sender, recipient, or body text (deadline 60 s) | `{"query", "mailboxes", "capped", "messages"}` |
+| `read` | Reads headers, body text, and attachment metadata without changing Mail's window or marking unread mail as read (deadline 60 s) | `{"id", "account", "mailbox", "uid", "from", "reply_to", "to", "cc", "subject", "date", "date_iso", "message_id", "in_reply_to", "references", "body", "attachments"}` (plus `"html"` with `--html`, `"raw"` with `--raw`) |
+| `download` | Downloads one or all attachments of a message to disk (deadline 120 s) | `{"id", "files": [{"index", "filename", "mime", "size", "human_size", "path"}, …]}` (plus `"path"` when one file, `"dir"` when writing into a directory) |
 | `send` | Sends a message now, as **Send** does on a message written in Mail. Deadline 120 s | `{"sent": true, "from", "to", "cc", "subject", "message_id"}` |
 | `open` | A `mailto:` link from Sola's opener: a new message in Mail's window, filled from the link ([open](#open)) | `{"opened": true}` |
+
+Message ids have the form `<account>:<mailbox>:<uid>` (for example
+`joshua@moonlight.pm:INBOX:1729`), as returned by `list`, `search`, and
+`mailboxes`. With a single connected account, `<mailbox>:<uid>` or a bare
+`<uid>` (in `INBOX`) also resolves. On `read` and `download`, omitting
+`-i`/`--id` acts on the message currently selected in Mail's window.
+
+`list` / `search` flags:
+
+| Flag | |
+|---|---|
+| `-m`, `--mailbox NAME` | Canonical mailbox (`INBOX`, `Sent`, `Drafts`, `Archive`, `Junk`, `Trash`, case-insensitive). `list` also accepts a smart mailbox name (default `INBOX`); `search` also accepts `all` (default: `INBOX`, `Sent`, `Archive`, `Drafts`) |
+| `-a`, `--account EMAIL` | Limit to one connected account (default: all connected accounts) |
+| `-n`, `--limit N` | Maximum messages to return (`list` default 25, `search` default 50; max 200) |
+| `-u`, `--unread` | `list` only: unread (`\Unseen`) messages only |
+| `--before UID` | `list` only: messages older than `UID` for paging (requires `--account` when more than one account is connected) |
+| `-q`, `--query TEXT` | `search` only (required; works positionally) |
+
+`read` / `download` flags:
+
+| Flag | |
+|---|---|
+| `-i`, `--id ID` | Message id (`<account>:<mailbox>:<uid>`; default: selected message in Mail) |
+| `-r`, `--raw` | `read` only: include the full raw RFC 5322 message source as `"raw"` |
+| `--html` | `read` only: include the raw HTML part as `"html"` (`null` if plain text only) |
+| `--mark-read` | `read` only: mark the message as read (`\Seen`) on the server |
+| `-n`, `--index N` | `download` only: 0-based attachment index from `read` (omit `--index` and `--name` to download all attachments) |
+| `--name FILE` | `download` only: attachment filename (exact, then case-insensitive match; exclusive with `--index`) |
+| `-o`, `--out PATH` | `download` only: destination directory, or explicit file path when `--index` or `--name` is given (default: `~/Downloads`). Directory writes auto-number collisions (`name-2.ext`); explicit file writes refuse an existing file unless `--force` |
+| `-f`, `--force` | `download` only: overwrite existing files (duplicate filenames within the same message still stay distinct) |
 
 `send` flags:
 
@@ -1191,9 +1231,15 @@ solactl mail send -t 'Jane Doe <jane@example.com>' -c bob@example.com \
   `<address> is not one of Mail's addresses: …`;
   `give the message as --body or --body-file`;
   `can't attach <path>: …`; `can't read the body from <path>: …`.
-- There is no confirm: anything that can reach the call socket can send
-  as you ([D3](../open-questions.md#d3--which-call-plane-methods-need-a-human-confirm-p1)).
-  Over MCP the tool is `mail_send`; its `attach` is one path.
+- None of `mailboxes`, `list`, `search`, `read`, `download`, or `send`
+  changes Mail's window, open folder, selection, scroll position, or draft.
+  `read` leaves unread mail unread unless `--mark-read` is passed.
+- There is no confirm: anything that can reach the call socket can read or
+  send as you ([D3](../open-questions.md#d3--which-call-plane-methods-need-a-human-confirm-p1)).
+  Over MCP the tools are `mail_mailboxes`, `mail_list`, `mail_search`,
+  `mail_read`, `mail_download`, and `mail_send`; `mail_send`'s `attach` is
+  one path, and `mail_download` of a single small PNG/JPEG also returns the
+  image inline.
 
 ## MCP (`solactl mcp`)
 

@@ -75,7 +75,47 @@ pub enum MailCmd {
     },
     Send(Outgoing, SendBy),
     SaveDraft(Outgoing),
+    /// Call-plane `mailboxes --refresh`: live IMAP counts straight to caller.
+    CallCounts {
+        accounts: serde_json::Value,
+        selected: Option<MailId>,
+        reply: ReplyTx,
+    },
+    /// Call-plane `list`: fetch mailbox rows straight to caller without touching UI.
+    CallList {
+        folder: FolderRef,
+        account: Option<String>,
+        limit: u32,
+        unread: bool,
+        before: Option<u32>,
+        reply: ReplyTx,
+    },
+    /// Call-plane `search`: search mailboxes straight to caller without touching UI.
+    CallSearch {
+        query: String,
+        folders: Vec<String>,
+        account: Option<String>,
+        limit: u32,
+        reply: ReplyTx,
+    },
+    /// Call-plane `read` / `download`: fetch body on account's read thread and reply.
+    CallFetchBody {
+        id: MailId,
+        mark_read: bool,
+        action: CallBodyAction,
+        reply: ReplyTx,
+    },
     Shutdown,
+}
+
+/// What a call-plane body fetch produces for the caller.
+#[derive(Debug, Clone)]
+pub enum CallBodyAction {
+    Read {
+        include_raw: bool,
+        include_html: bool,
+    },
+    Download(crate::calls::download::DownloadPlan),
 }
 
 /// Who hears how a send went.
@@ -157,6 +197,8 @@ pub enum MailEvent {
     DraftSaved,
     /// INBOX changed on the server (IDLE, after move rules).
     NewMail,
+    /// A call-plane `read --mark-read` marked this message `\Seen`.
+    MarkedRead(MailId),
     Failed {
         op: Op,
         message: String,

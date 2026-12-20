@@ -513,3 +513,78 @@ fn move_message_succeeds_even_when_envelope_peek_fails_to_parse() {
         .expect("move should succeed despite broken envelope");
     assert_eq!(dest_uid, Some(501));
 }
+
+#[test]
+fn unread_page_uses_search_and_falls_back_on_search_parse_error() {
+    // 1. Normal UID SEARCH UNDELETED UNSEEN path.
+    let connects = Arc::new(Mutex::new(0));
+    let connector = ScriptedConnector::new(Arc::clone(&connects), move |tag, cmd| {
+        if let Some(r) = ok_login_or_cap(tag, cmd) {
+            return r;
+        }
+        if cmd == "SELECT \"INBOX\"" {
+            return select_reply(tag, 3, 20);
+        }
+        if cmd == "UID SEARCH UNDELETED UNSEEN" {
+            return format!("* SEARCH 10 14 18\r\n{tag} OK SEARCH\r\n").into_bytes();
+        }
+        if cmd.starts_with("UID FETCH 14,10 ") {
+            let h1 = hdr_literal("A <a@x.com>", "j@m.pm", "Older unread", "Mon, 14 Dec 2026 10:00:00 +0000");
+            let h2 = hdr_literal("B <b@x.com>", "j@m.pm", "Mid unread", "Mon, 14 Dec 2026 11:00:00 +0000");
+            return format!(
+                "* 1 FETCH (UID 10 FLAGS () INTERNALDATE \"14-Dec-2026 10:00:00 +0000\" \
+                 BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)] {h1})\r\n\
+                 * 2 FETCH (UID 14 FLAGS () INTERNALDATE \"14-Dec-2026 11:00:00 +0000\" \
+                 BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)] {h2})\r\n\
+                 {tag} OK FETCH\r\n"
+            )
+            .into_bytes();
+        }
+        panic!("unexpected command: {tag} {cmd}");
+    });
+
+    let mut client = ImapClient::connect_with(&test_account(), connector).expect("connect");
+    let excluded: HashSet<u32> = [18].into_iter().collect();
+    let page = client
+        .unread_page("INBOX", "INBOX", None, 10, &excluded)
+        .expect("unread page");
+    assert_eq!(page.total, 2);
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0].id.uid, 14);
+    assert_eq!(page.rows[1].id.uid, 10);
+
+    // 2. Fallback when SEARCH reply fails to parse: reconnects and scans sequence range.
+    let connects2 = Arc::new(Mutex::new(0));
+    let connector2 = ScriptedConnector::new(Arc::clone(&connects2), move |tag, cmd| {
+        if let Some(r) = ok_login_or_cap(tag, cmd) {
+            return r;
+        }
+        if cmd == "SELECT \"INBOX\"" {
+            return select_reply(tag, 2, 20);
+        }
+        if cmd == "UID SEARCH UNDELETED UNSEEN" {
+            return format!("* ESEARCH (TAG \"{tag}\") UID\r\n{tag} OK SEARCH\r\n").into_bytes();
+        }
+        if cmd.starts_with("FETCH 1:2 ") {
+            let h1 = hdr_literal("A <a@x.com>", "j@m.pm", "Read one", "Mon, 14 Dec 2026 10:00:00 +0000");
+            let h2 = hdr_literal("B <b@x.com>", "j@m.pm", "Unread one", "Mon, 14 Dec 2026 11:00:00 +0000");
+            return format!(
+                "* 1 FETCH (UID 10 FLAGS (\\Seen) INTERNALDATE \"14-Dec-2026 10:00:00 +0000\" \
+                 BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)] {h1})\r\n\
+                 * 2 FETCH (UID 14 FLAGS () INTERNALDATE \"14-Dec-2026 11:00:00 +0000\" \
+                 BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE X-FORWARDED-FOR)] {h2})\r\n\
+                 {tag} OK FETCH\r\n"
+            )
+            .into_bytes();
+        }
+        panic!("unexpected command: {tag} {cmd}");
+    });
+
+    let mut client2 = ImapClient::connect_with(&test_account(), connector2).expect("connect2");
+    let page2 = client2
+        .unread_page("INBOX", "INBOX", None, 10, &HashSet::new())
+        .expect("unread fallback page");
+    assert_eq!(page2.rows.len(), 1);
+    assert_eq!(page2.rows[0].id.uid, 14);
+    assert_eq!(page2.rows[0].subject, "Unread one");
+}

@@ -12,7 +12,7 @@ mod read;
 mod send;
 mod write;
 
-pub use cmds::{Flag, LinkState, MailCmd, MailEvent, Op, Page, SendBy};
+pub use cmds::{CallBodyAction, Flag, LinkState, MailCmd, MailEvent, Op, Page, SendBy};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
@@ -20,13 +20,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use sola_bus::topics::{MailConfig, MailRule, mail_addr_key};
+use sola_kit::sola_call::ReplyTx;
 use tracing::{debug, info, warn};
 
 use crate::bridge;
 use crate::protocol::account::smtp_for;
 use crate::protocol::imap::{Rows, SEARCH_CAP};
 use crate::protocol::sender::{Outgoing, build_message};
-use crate::protocol::{Account, FolderRef, MessageSummary};
+use crate::protocol::{Account, FolderRef, MailId, MessageSummary};
 use account::AccountHandle;
 use merge::AccountCounts;
 use read::ReadReq;
@@ -127,6 +128,22 @@ enum JobKind {
     Empty {
         folder: String,
     },
+    CallCounts {
+        accounts: serde_json::Value,
+        selected: Option<MailId>,
+        reply: ReplyTx,
+    },
+    CallList {
+        folder: FolderRef,
+        limit: u32,
+        reply: ReplyTx,
+    },
+    CallSearch {
+        query: String,
+        folders: Vec<String>,
+        limit: u32,
+        reply: ReplyTx,
+    },
 }
 
 struct Job {
@@ -221,6 +238,7 @@ impl Coordinator {
                         folder: folder.clone(),
                         before,
                         limit,
+                        unread: false,
                     }))
                 });
                 if !started {
@@ -299,6 +317,109 @@ impl Coordinator {
             }
             MailCmd::Send(msg, by) => self.send(msg, by),
             MailCmd::SaveDraft(msg) => self.save_draft(msg),
+            MailCmd::CallCounts {
+                accounts,
+                selected,
+                reply,
+            } => {
+                let kind = JobKind::CallCounts {
+                    accounts,
+                    selected,
+                    reply: reply.clone(),
+                };
+                let started = self.start_job(kind, |job, _| {
+                    Some(Req::Read(ReadReq::Counts { job }))
+                });
+                if !started {
+                    reply.err("no account is connected yet");
+                }
+            }
+            MailCmd::CallList {
+                folder,
+                account,
+                limit,
+                unread,
+                before,
+                reply,
+            } => {
+                let kind = JobKind::CallList {
+                    folder: folder.clone(),
+                    limit,
+                    reply: reply.clone(),
+                };
+                let target_acct = account.as_deref().map(mail_addr_key);
+                let started = self.start_job(kind, |job, h| {
+                    if let Some(want) = target_acct.as_deref()
+                        && h.id() != want
+                    {
+                        return None;
+                    }
+                    Some(Req::Read(ReadReq::List {
+                        job,
+                        folder: folder.clone(),
+                        before,
+                        limit,
+                        unread,
+                    }))
+                });
+                if !started {
+                    match account {
+                        Some(a) => reply.err(format!("account {a} is not connected")),
+                        None => reply.err("no account is connected yet"),
+                    }
+                }
+            }
+            MailCmd::CallSearch {
+                query,
+                folders,
+                account,
+                limit,
+                reply,
+            } => {
+                let kind = JobKind::CallSearch {
+                    query: query.clone(),
+                    folders: folders.clone(),
+                    limit,
+                    reply: reply.clone(),
+                };
+                let target_acct = account.as_deref().map(mail_addr_key);
+                let started = self.start_job(kind, |job, h| {
+                    if let Some(want) = target_acct.as_deref()
+                        && h.id() != want
+                    {
+                        return None;
+                    }
+                    Some(Req::Read(ReadReq::Search {
+                        job,
+                        query: query.clone(),
+                        folders: folders.clone(),
+                    }))
+                });
+                if !started {
+                    match account {
+                        Some(a) => reply.err(format!("account {a} is not connected")),
+                        None => reply.err("no account is connected yet"),
+                    }
+                }
+            }
+            MailCmd::CallFetchBody {
+                id,
+                mark_read,
+                action,
+                reply,
+            } => {
+                let sent = self.handle_for(&id.account).is_some_and(|h| {
+                    h.read(ReadReq::CallBody {
+                        id: id.clone(),
+                        mark_read,
+                        action,
+                        reply: reply.clone(),
+                    })
+                });
+                if !sent {
+                    reply.err(format!("account {} is not connected", id.account));
+                }
+            }
             MailCmd::Shutdown => {}
         }
     }
@@ -446,6 +567,14 @@ impl Coordinator {
     }
 
     fn shutdown(&mut self) {
+        for (_, job) in self.jobs.drain() {
+            match job.kind {
+                JobKind::CallCounts { reply, .. }
+                | JobKind::CallList { reply, .. }
+                | JobKind::CallSearch { reply, .. } => reply.err("Mail is shutting down"),
+                _ => {}
+            }
+        }
         let joins: Vec<_> = self
             .slots
             .drain(..)
@@ -679,6 +808,99 @@ fn finish(job: Job) {
                 })
                 .collect();
             bridge::emit(MailEvent::Emptied { folder, failed });
+        }
+        JobKind::CallCounts {
+            accounts,
+            selected,
+            reply,
+        } => {
+            let mut parts = Vec::new();
+            let mut last_err = String::new();
+            for (_, part) in job.parts {
+                match part {
+                    Part::Counts(Ok(c)) => parts.push(c),
+                    Part::Counts(Err(e)) => last_err = e,
+                    _ => {}
+                }
+            }
+            if parts.is_empty() {
+                let msg = if last_err.is_empty() {
+                    "no account answered".into()
+                } else {
+                    last_err
+                };
+                reply.err(msg);
+                return;
+            }
+            let (folders, smart) = merge::counts(parts);
+            reply.ok(crate::calls::format_mailboxes(
+                accounts,
+                &folders,
+                &smart,
+                selected.as_ref(),
+            ));
+        }
+        JobKind::CallList {
+            folder,
+            limit,
+            reply,
+        } => {
+            let mut failed = Vec::new();
+            let mut ok = Vec::new();
+            let mut last_err = String::new();
+            for (account, part) in job.parts {
+                match part {
+                    Part::Rows(Ok(rows)) => ok.push(rows),
+                    Part::Rows(Err(e)) => {
+                        failed.push(account);
+                        last_err = e;
+                    }
+                    _ => {}
+                }
+            }
+            if ok.is_empty() {
+                let msg = if last_err.is_empty() {
+                    "no account answered".into()
+                } else {
+                    last_err
+                };
+                reply.err(msg);
+                return;
+            }
+            let (rows, total) = merge::pages(ok, limit);
+            let mailbox = match &folder {
+                FolderRef::Mailbox(name) | FolderRef::Smart(name) => name.clone(),
+            };
+            reply.ok(serde_json::json!({
+                "mailbox": mailbox,
+                "total": total,
+                "messages": rows.iter().map(crate::calls::format_summary).collect::<Vec<_>>(),
+                "failed_accounts": failed,
+            }));
+        }
+        JobKind::CallSearch {
+            query,
+            folders,
+            limit,
+            reply,
+        } => {
+            let mut rows = Vec::new();
+            let mut capped = false;
+            for (_, part) in job.parts {
+                if let Part::Search { rows: r, capped: c } = part {
+                    rows.extend(r);
+                    capped |= c;
+                }
+            }
+            rows.sort_by(MessageSummary::cmp_recency);
+            capped |= rows.len() > limit as usize;
+            rows.truncate(limit as usize);
+            reply.ok(serde_json::json!({
+                "query": query,
+                "mailboxes": folders,
+                "capped": capped,
+                "messages": rows.iter().map(crate::calls::format_summary).collect::<Vec<_>>(),
+            }));
         }
     }
 }

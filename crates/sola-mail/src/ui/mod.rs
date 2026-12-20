@@ -41,7 +41,7 @@ use crate::protocol::{
     Account, Folder, FolderRef, MailAttachment, MailId, MessageSummary, attachments,
 };
 use crate::snapshot::{self, Snapshot};
-use crate::worker::{Flag, LinkState, MailCmd, MailEvent, Op, Page, SendBy};
+use crate::worker::{CallBodyAction, Flag, LinkState, MailCmd, MailEvent, Op, Page, SendBy};
 use chrome::Toast;
 use compose::{Compose, Edit, Field};
 use contacts::Contacts;
@@ -688,6 +688,7 @@ impl App {
             },
             MailEvent::Changed => self.refresh(true),
             MailEvent::NewMail => self.refresh(true),
+            MailEvent::MarkedRead(id) => self.mark_seen_locally(&id),
             MailEvent::NotConfigured => {
                 self.setup = Setup::Missing;
                 self.links.clear();
@@ -1256,9 +1257,32 @@ impl App {
     /// `open` from Sola's opener: a `mailto:` link becomes a new letter, in
     /// front.
     fn on_call(&mut self, inc: sola_kit::sola_call::Incoming) -> Task<Msg> {
-        if inc.method == crate::calls::SEND {
-            self.send_for_call(inc);
-            return Task::none();
+        match inc.method.as_str() {
+            crate::calls::MAILBOXES => {
+                self.mailboxes_for_call(inc);
+                return Task::none();
+            }
+            crate::calls::LIST => {
+                self.list_for_call(inc);
+                return Task::none();
+            }
+            crate::calls::SEARCH => {
+                self.search_for_call(inc);
+                return Task::none();
+            }
+            crate::calls::READ => {
+                self.read_for_call(inc);
+                return Task::none();
+            }
+            crate::calls::DOWNLOAD => {
+                self.download_for_call(inc);
+                return Task::none();
+            }
+            crate::calls::SEND => {
+                self.send_for_call(inc);
+                return Task::none();
+            }
+            _ => {}
         }
         let Some(target) = sola_kit::opener::open_target(&inc) else {
             inc.reply.err(format!("unknown method {}", inc.method));
@@ -1299,6 +1323,224 @@ impl App {
             }
             Err(e) => inc.reply.err(e),
         }
+    }
+
+    fn ready_account_ids(&self) -> Vec<String> {
+        self.links
+            .iter()
+            .filter(|l| l.state == LinkState::Ready)
+            .map(|l| l.id.clone())
+            .collect()
+    }
+
+    fn accounts_json(&self) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = self
+            .links
+            .iter()
+            .map(|l| match &l.state {
+                LinkState::Ready => serde_json::json!({
+                    "id": l.id,
+                    "email": l.email,
+                    "state": "ready",
+                }),
+                LinkState::Connecting => serde_json::json!({
+                    "id": l.id,
+                    "email": l.email,
+                    "state": "connecting",
+                }),
+                LinkState::Failed(err) => serde_json::json!({
+                    "id": l.id,
+                    "email": l.email,
+                    "state": "failed",
+                    "error": err,
+                }),
+            })
+            .collect();
+        serde_json::Value::Array(items)
+    }
+
+    fn account_unavailable_reason(&self, account: &str) -> String {
+        if self.setup == Setup::Missing {
+            return "mail is not set up".into();
+        }
+        let key = mail_addr_key(account);
+        if let Some(link) = self.links.iter().find(|l| l.id == key || l.id == account) {
+            return match &link.state {
+                LinkState::Ready => format!("account {} is not connected", link.id),
+                LinkState::Connecting => format!("account {} is still connecting", link.id),
+                LinkState::Failed(err) => {
+                    format!("account {} is not connected: {err}", link.id)
+                }
+            };
+        }
+        let ready = self.ready_account_ids();
+        if ready.is_empty() {
+            "no account is connected yet".into()
+        } else {
+            format!(
+                "unknown account {account:?} (connected: {})",
+                ready.join(", ")
+            )
+        }
+    }
+
+    fn mark_seen_locally(&mut self, id: &MailId) {
+        if let Some(m) = self.list.row_mut(id)
+            && !m.seen
+        {
+            m.seen = true;
+            self.flags.set(id, Flag::Seen, true);
+            self.bump_unread(id, -1);
+        }
+    }
+
+    /// `solactl mail mailboxes`: accounts, mailbox counts, and selected message.
+    fn mailboxes_for_call(&self, inc: sola_kit::sola_call::Incoming) {
+        let refresh = match crate::calls::mailboxes_refresh(&inc.params) {
+            Ok(r) => r,
+            Err(e) => return inc.reply.err(e),
+        };
+        let accounts = self.accounts_json();
+        if refresh && self.any_ready() {
+            mail_send(MailCmd::CallCounts {
+                accounts,
+                selected: self.selected.clone(),
+                reply: inc.reply,
+            });
+            return;
+        }
+        inc.reply.ok(crate::calls::format_mailboxes(
+            accounts,
+            &self.folders,
+            &self.smart,
+            self.selected.as_ref(),
+        ));
+    }
+
+    /// `solactl mail list`: fetch mailbox rows straight to the caller.
+    fn list_for_call(&self, inc: sola_kit::sola_call::Incoming) {
+        if self.setup == Setup::Missing {
+            return inc.reply.err("mail is not set up");
+        }
+        let ready = self.ready_account_ids();
+        if ready.is_empty() {
+            return inc.reply.err("no account is connected yet");
+        }
+        let req = match crate::calls::list_request(&inc.params, &self.config.rules, &ready) {
+            Ok(r) => r,
+            Err(e) => return inc.reply.err(e),
+        };
+        mail_send(MailCmd::CallList {
+            folder: req.folder,
+            account: req.account,
+            limit: req.limit,
+            unread: req.unread,
+            before: req.before,
+            reply: inc.reply,
+        });
+    }
+
+    /// `solactl mail search`: search mailboxes straight to the caller.
+    fn search_for_call(&self, inc: sola_kit::sola_call::Incoming) {
+        if self.setup == Setup::Missing {
+            return inc.reply.err("mail is not set up");
+        }
+        let ready = self.ready_account_ids();
+        if ready.is_empty() {
+            return inc.reply.err("no account is connected yet");
+        }
+        let req = match crate::calls::search_request(&inc.params, &ready) {
+            Ok(r) => r,
+            Err(e) => return inc.reply.err(e),
+        };
+        mail_send(MailCmd::CallSearch {
+            query: req.query,
+            folders: req.folders,
+            account: req.account,
+            limit: req.limit,
+            reply: inc.reply,
+        });
+    }
+
+    /// `solactl mail read`: return headers, body text, and attachment metadata.
+    fn read_for_call(&mut self, inc: sola_kit::sola_call::Incoming) {
+        if self.setup == Setup::Missing {
+            return inc.reply.err("mail is not set up");
+        }
+        let ready = self.ready_account_ids();
+        let req = match crate::calls::read_request(&inc.params, self.selected.as_ref(), &ready) {
+            Ok(r) => r,
+            Err(e) => return inc.reply.err(e),
+        };
+        // Fast path when the open letter already holds this message.
+        if let Some(body) = self.reader.body().filter(|b| b.id == req.id) {
+            if req.mark_read && !ready.iter().any(|a| a == &req.id.account) {
+                return inc.reply.err(self.account_unavailable_reason(&req.id.account));
+            }
+            let data = crate::calls::format_body(body, req.include_raw, req.include_html);
+            if req.mark_read {
+                self.mark_seen_locally(&req.id);
+                mail_send(MailCmd::SetFlag {
+                    id: req.id,
+                    flag: Flag::Seen,
+                    on: true,
+                });
+            }
+            inc.reply.ok(data);
+            return;
+        }
+        if !ready.iter().any(|a| a == &req.id.account) {
+            return inc.reply.err(self.account_unavailable_reason(&req.id.account));
+        }
+        mail_send(MailCmd::CallFetchBody {
+            id: req.id,
+            mark_read: req.mark_read,
+            action: CallBodyAction::Read {
+                include_raw: req.include_raw,
+                include_html: req.include_html,
+            },
+            reply: inc.reply,
+        });
+    }
+
+    /// `solactl mail download`: save one or all attachments of a message to disk.
+    fn download_for_call(&self, inc: sola_kit::sola_call::Incoming) {
+        if self.setup == Setup::Missing {
+            return inc.reply.err("mail is not set up");
+        }
+        let ready = self.ready_account_ids();
+        let req = match crate::calls::download_request(&inc.params, self.selected.as_ref(), &ready)
+        {
+            Ok(r) => r,
+            Err(e) => return inc.reply.err(e),
+        };
+        // Fast path when the open letter already holds this message (write off UI thread).
+        if let Some(body) = self.reader.body().filter(|b| b.id == req.id) {
+            let id = body.id.clone();
+            let atts = body.attachments.clone();
+            let plan = req.plan;
+            let reply_err = inc.reply.clone();
+            let reply = inc.reply;
+            if let Err(e) = std::thread::Builder::new()
+                .name("sola-mail-dl".into())
+                .spawn(move || match crate::calls::download::save_attachments(&id, &atts, &plan) {
+                    Ok(data) => reply.ok(data),
+                    Err(e) => reply.err(e),
+                })
+            {
+                reply_err.err(format!("couldn't start download: {e}"));
+            }
+            return;
+        }
+        if !ready.iter().any(|a| a == &req.id.account) {
+            return inc.reply.err(self.account_unavailable_reason(&req.id.account));
+        }
+        mail_send(MailCmd::CallFetchBody {
+            id: req.id,
+            mark_read: false,
+            action: CallBodyAction::Download(req.plan),
+            reply: inc.reply,
+        });
     }
 
     fn start_compose(&mut self, make: impl FnOnce(&Self) -> compose::Draft) -> Task<Msg> {
@@ -1736,6 +1978,7 @@ fn worker_label(ev: &MailEvent) -> &'static str {
         MailEvent::Sent => "worker:sent",
         MailEvent::DraftSaved => "worker:draft-saved",
         MailEvent::NewMail => "worker:new-mail",
+        MailEvent::MarkedRead(_) => "worker:marked-read",
         MailEvent::Failed { .. } => "worker:failed",
     }
 }

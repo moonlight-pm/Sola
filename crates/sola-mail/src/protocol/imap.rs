@@ -248,6 +248,64 @@ impl<T: Read + Write, C: Connector<T>> ImapClient<T, C> {
         Ok(Rows { rows, total })
     }
 
+    /// Unread (`\Unseen`) rows of `remote` older than UID `before` (newest
+    /// when `None`), skipping `exclude`. Uses `UID SEARCH UNDELETED UNSEEN`
+    /// and falls back to scanning newest sequence windows if the server's
+    /// SEARCH reply fails to parse.
+    pub fn unread_page(
+        &mut self,
+        remote: &str,
+        canonical: &str,
+        before: Option<u32>,
+        limit: u32,
+        exclude: &HashSet<u32>,
+    ) -> anyhow::Result<Rows> {
+        let id = self.account.id();
+        if let Ok(uids) = self.uid_search_checked(remote, "UNDELETED UNSEEN", "unread") {
+            let mut uids: Vec<u32> = uids
+                .into_iter()
+                .filter(|u| !exclude.contains(u))
+                .collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            let total = uids.len() as u32;
+            let page: Vec<u32> = uids
+                .into_iter()
+                .filter(|u| before.is_none_or(|b| *u < b))
+                .take(limit as usize)
+                .collect();
+            let rows = self.fetch_summary_uids(remote, canonical, &page, &id)?;
+            return Ok(Rows { rows, total });
+        }
+
+        // Fallback when SEARCH cannot be parsed: scan newest sequence windows.
+        let stamp = self.with_reconnect(|s| s.select_folder(remote))?;
+        let mut end = match before {
+            None => stamp.exists,
+            Some(uid) => self.with_reconnect(|s| {
+                s.ensure_selected(remote)?;
+                s.seq_before(uid, stamp.exists)
+            })?,
+        };
+        let mut rows: Vec<MessageSummary> = Vec::new();
+        let mut scanned = 0u32;
+        let mut window = limit.max(50);
+        const MAX_FALLBACK_SCAN: u32 = 500;
+        while end > 0 && rows.len() < limit as usize && scanned < MAX_FALLBACK_SCAN && limit > 0 {
+            let take = window.min(MAX_FALLBACK_SCAN - scanned);
+            let start = end.saturating_sub(take.saturating_sub(1)).max(1);
+            let fetched =
+                self.fetch_summary_range(remote, canonical, stamp, start, end, &id, exclude)?;
+            scanned += end - start + 1;
+            rows.extend(fetched.into_iter().filter(|m| !m.seen));
+            end = start - 1;
+            window = (window * 2).min(MAX_WINDOW);
+        }
+        rows.sort_unstable_by_key(|m| std::cmp::Reverse(m.id.uid));
+        rows.truncate(limit as usize);
+        let total = rows.len() as u32;
+        Ok(Rows { rows, total })
+    }
+
     /// INBOX UIDs matched by any smart mailbox rule.
     pub fn smart_uids(&mut self, rules: &[MailRule]) -> anyhow::Result<HashSet<u32>> {
         let mut union = HashSet::new();
@@ -280,6 +338,37 @@ impl<T: Read + Write, C: Connector<T>> ImapClient<T, C> {
                 s.ensure_selected("INBOX")?;
                 Ok(s.session_mut()?.uid_search(&query)?)
             })?
+            .into_iter()
+            .collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        let total = uids.len() as u32;
+        let page: Vec<u32> = uids
+            .into_iter()
+            .filter(|u| before.is_none_or(|b| *u < b))
+            .take(limit as usize)
+            .collect();
+        let id = self.account.id();
+        let rows = self.fetch_summary_uids("INBOX", "INBOX", &page, &id)?;
+        Ok(Rows { rows, total })
+    }
+
+    /// Unread rows of one smart mailbox (INBOX rows matching `rule`), older
+    /// than `before`.
+    pub fn smart_unread_page(
+        &mut self,
+        rule: &MailRule,
+        before: Option<u32>,
+        limit: u32,
+    ) -> anyhow::Result<Rows> {
+        let query = imap_search(&rule.conditions);
+        if query.is_empty() {
+            return Ok(Rows {
+                rows: Vec::new(),
+                total: 0,
+            });
+        }
+        let mut uids: Vec<u32> = self
+            .uid_search_best_effort("INBOX", &format!("UNDELETED UNSEEN {query}"), &rule.name)
             .into_iter()
             .collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
@@ -766,6 +855,19 @@ impl<T: Read + Write, C: Connector<T>> ImapClient<T, C> {
     /// Best-effort `UID SEARCH` that always invalidates a poisoned stream
     /// so a server's unparseable search reply never breaks later commands.
     fn uid_search_best_effort(&mut self, remote: &str, query: &str, label: &str) -> HashSet<u32> {
+        self.uid_search_checked(remote, query, label)
+            .unwrap_or_default()
+    }
+
+    /// `UID SEARCH` that invalidates a poisoned stream on any stream/parse
+    /// error and logs it, returning `Err(())` so callers can choose whether
+    /// to treat it as empty or fall back.
+    fn uid_search_checked(
+        &mut self,
+        remote: &str,
+        query: &str,
+        label: &str,
+    ) -> Result<HashSet<u32>, ()> {
         if self.session.is_none()
             && let Err(e) = self.reconnect()
         {
@@ -775,14 +877,14 @@ impl<T: Read + Write, C: Connector<T>> ImapClient<T, C> {
                 label,
                 "IMAP reconnect before SEARCH failed: {e}"
             );
-            return HashSet::new();
+            return Err(());
         }
         let result = run_caught(|| {
             self.ensure_selected(remote)?;
             Ok(self.session_mut()?.uid_search(query)?)
         });
         match result {
-            Ok(uids) => uids,
+            Ok(uids) => Ok(uids),
             Err(e) => {
                 if is_stream_error(&e) {
                     self.invalidate();
@@ -793,17 +895,17 @@ impl<T: Read + Write, C: Connector<T>> ImapClient<T, C> {
                         remote,
                         label,
                         wire = wire.as_str(),
-                        "IMAP SEARCH failed (treating as empty): {e}"
+                        "IMAP SEARCH failed: {e}"
                     );
                 } else {
                     warn!(
                         host = self.account.imap_host.as_str(),
                         remote,
                         label,
-                        "IMAP SEARCH failed (treating as empty): {e}"
+                        "IMAP SEARCH failed: {e}"
                     );
                 }
-                HashSet::new()
+                Err(())
             }
         }
     }

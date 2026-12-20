@@ -170,12 +170,15 @@ no Undo or Redo.
 
 ### From the command line
 
-While Mail is open, `solactl mail send` sends a message without the
-window: recipients, subject, the body (or a file with it), any From
-address of yours, and files to attach. It goes out as **Send** would, the
-Sent copy included, and answers once the server took it or with the
-server's refusal. Agents reach it the same way, or over MCP as
-`mail_send`. See [solactl § Mail](solactl.md#mail-solactl-mail).
+While Mail is open, `solactl mail` reaches it without disturbing the window:
+`mailboxes`, `list`, `search`, `read` (with optional `--raw`, `--html`, and
+`--mark-read`; leaves unread mail unread by default), `download` (one or all
+attachments to disk), and `send` (recipients, subject, the body or a file
+with it, any From address of yours, and files to attach). `send` goes out
+as **Send** would, the Sent copy included, and answers once the server took
+it or with the server's refusal. Agents reach the same methods over MCP as
+`mail_mailboxes`, `mail_list`, `mail_search`, `mail_read`, `mail_download`,
+and `mail_send`. See [solactl § Mail](solactl.md#mail-solactl-mail).
 
 ### Erasing
 

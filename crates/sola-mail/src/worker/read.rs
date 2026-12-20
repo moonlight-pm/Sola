@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 
+use sola_kit::sola_call::ReplyTx;
 use tracing::warn;
 
-use super::cmds::{Flag, MailEvent, Op};
+use super::cmds::{CallBodyAction, Flag, MailEvent, Op};
 use super::merge::AccountCounts;
 use super::{Input, KEEPALIVE, Part, Rules};
 use crate::bridge;
@@ -22,6 +23,7 @@ pub enum ReadReq {
         folder: FolderRef,
         before: Option<u32>,
         limit: u32,
+        unread: bool,
     },
     Counts {
         job: u64,
@@ -32,6 +34,12 @@ pub enum ReadReq {
         folders: Vec<String>,
     },
     Body(MailId),
+    CallBody {
+        id: MailId,
+        mark_read: bool,
+        action: CallBodyAction,
+        reply: ReplyTx,
+    },
     Flag {
         id: MailId,
         flag: Flag,
@@ -102,7 +110,7 @@ fn prioritize(batch: Vec<ReadReq>) -> Vec<ReadReq> {
     for (i, req) in batch.into_iter().enumerate() {
         match req {
             ReadReq::Body(_) if Some(i) != last_body => {}
-            ReadReq::Body(_) | ReadReq::Flag { .. } => urgent.push(req),
+            ReadReq::Body(_) | ReadReq::CallBody { .. } | ReadReq::Flag { .. } => urgent.push(req),
             _ => rest.push(req),
         }
     }
@@ -118,8 +126,11 @@ impl Reader {
                 folder,
                 before,
                 limit,
+                unread,
             } => {
-                let page = self.list(&folder, before, limit).map_err(|e| e.to_string());
+                let page = self
+                    .list(&folder, before, limit, unread)
+                    .map_err(|e| e.to_string());
                 self.reply(job, Part::Rows(page));
             }
             ReadReq::Counts { job } => {
@@ -168,6 +179,66 @@ impl Reader {
                     }
                 }
             }
+            ReadReq::CallBody {
+                id,
+                mark_read,
+                action,
+                reply,
+            } => {
+                let Some(remote) = boxes::remote(&self.map, &id.folder).map(str::to_string) else {
+                    reply.err(format!("this account has no {} mailbox", id.folder));
+                    return;
+                };
+                match self.client.fetch_body(&remote, &id) {
+                    Ok(body) => {
+                        if mark_read {
+                            if let Err(e) =
+                                self.client.set_flag(&remote, id.uid, Flag::Seen.imap(), true)
+                            {
+                                warn!(
+                                    account = self.account.as_str(),
+                                    uid = id.uid,
+                                    "call read --mark-read failed: {e}"
+                                );
+                                reply.err(format!(
+                                    "read message, but failed to mark as read: {e}"
+                                ));
+                                return;
+                            }
+                            bridge::emit(MailEvent::MarkedRead(id));
+                        }
+                        match action {
+                            CallBodyAction::Read {
+                                include_raw,
+                                include_html,
+                            } => reply.ok(crate::calls::format_body(
+                                &body,
+                                include_raw,
+                                include_html,
+                            )),
+                            CallBodyAction::Download(plan) => {
+                                match crate::calls::download::save_attachments(
+                                    &body.id,
+                                    &body.attachments,
+                                    &plan,
+                                ) {
+                                    Ok(data) => reply.ok(data),
+                                    Err(e) => reply.err(e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            account = self.account.as_str(),
+                            folder = id.folder.as_str(),
+                            uid = id.uid,
+                            "call body fetch failed: {e}"
+                        );
+                        reply.err(e.to_string());
+                    }
+                }
+            }
             ReadReq::Flag { id, flag, on } => {
                 let result = match boxes::remote(&self.map, &id.folder) {
                     Some(remote) => self.client.set_flag(remote, id.uid, flag.imap(), on),
@@ -194,10 +265,12 @@ impl Reader {
         folder: &FolderRef,
         before: Option<u32>,
         limit: u32,
+        unread: bool,
     ) -> anyhow::Result<Rows> {
         let rules = self.rules.read().unwrap_or_else(|e| e.into_inner()).clone();
         match folder {
             FolderRef::Smart(name) => match rules.iter().find(|r| is_smart(r) && r.name == *name) {
+                Some(rule) if unread => self.client.smart_unread_page(rule, before, limit),
                 Some(rule) => self.client.smart_page(rule, before, limit),
                 None => Ok(empty_page()),
             },
@@ -214,7 +287,11 @@ impl Reader {
                 } else {
                     HashSet::new()
                 };
-                self.client.page(remote, name, before, limit, &exclude)
+                if unread {
+                    self.client.unread_page(remote, name, before, limit, &exclude)
+                } else {
+                    self.client.page(remote, name, before, limit, &exclude)
+                }
             }
         }
     }
@@ -267,6 +344,7 @@ mod tests {
         reqs.iter()
             .map(|r| match r {
                 ReadReq::Body(id) => format!("body{}", id.uid),
+                ReadReq::CallBody { id, .. } => format!("call-body{}", id.uid),
                 ReadReq::Flag { id, .. } => format!("flag{}", id.uid),
                 ReadReq::List { job, .. } => format!("list{job}"),
                 ReadReq::Counts { job } => format!("counts{job}"),
