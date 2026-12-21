@@ -1026,8 +1026,10 @@ impl Engine {
             }
             Command::Fetch { attachment } => jobs::fetch(self.shared.clone(), self.inputs.clone(), attachment),
             Command::Retry { message } => {
+                if !self.store().retry(message)? {
+                    return Ok(());
+                }
                 let (conversation, _, timestamp) = self.store().message_address(message)?;
-                self.store().retry(message)?;
                 self.store().enqueue(&Outgoing {
                     id: 0,
                     conversation: Some(conversation),

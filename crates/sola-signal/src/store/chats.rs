@@ -679,10 +679,12 @@ impl Store {
             .context("message")
     }
 
-    /// A message that failed is to be tried again.
-    pub fn retry(&self, message: Id) -> Result<()> {
-        self.db().execute("UPDATE messages SET status = 0 WHERE id = ?1 AND outgoing = 1 AND status = 4", [message])?;
-        Ok(())
+    /// A message that failed is to be tried again. True if it was failed.
+    pub fn retry(&self, message: Id) -> Result<bool> {
+        let changed = self
+            .db()
+            .execute("UPDATE messages SET status = 0 WHERE id = ?1 AND outgoing = 1 AND status = 4", [message])?;
+        Ok(changed > 0)
     }
 
     /// A message taken back by its sender: its place stays, its content goes.
@@ -1086,6 +1088,35 @@ mod tests {
         store.open_conversation(conversation, 100).unwrap();
         let chat = store.chats().unwrap().remove(0);
         assert_eq!((chat.member_count, chat.pending_count), (1, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retry_transitions_failed_message_once() {
+        let dir = std::env::temp_dir().join(format!("sola-signal-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&dir.join("signal.db")).unwrap();
+        let me = store.recipient_for(Aci::from(uuid::Uuid::from_u128(0xb0b))).unwrap();
+        let alice = store.recipient_for(Aci::from(uuid::Uuid::from_u128(0xa11ce))).unwrap();
+        let conv = store.conversation_with(alice).unwrap();
+        let id = store
+            .add_message(&NewMessage {
+                conversation: conv,
+                sender: me,
+                sent_at: 10,
+                received_at: 10,
+                body: "hello".into(),
+                outgoing: true,
+                status: Some(Status::Sending),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+
+        assert!(!store.retry(id).unwrap());
+        assert!(store.raise_status(id, Status::Failed).unwrap());
+        assert!(store.retry(id).unwrap());
+        assert!(!store.retry(id).unwrap());
+        assert_eq!(store.thread(conv, 10, me).unwrap()[0].status, Status::Sending);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

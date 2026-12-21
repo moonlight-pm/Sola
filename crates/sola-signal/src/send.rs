@@ -153,7 +153,8 @@ impl<'a> Sender<'a> {
         }
         let mut sealed =
             options.access_key.zip(self.sealed.as_ref()).filter(|_| !ours && matches!(payload, Payload::Content(_)));
-        for _ in 0..ATTEMPTS {
+        let mut corrections = 0;
+        loop {
             let messages = match &payload {
                 Payload::Content(plaintext) => encrypt(&self.store, self.account, &name, plaintext).await,
                 Payload::Notice(notice) => open_sessions(&self.store, self.account, &name).map(|open| {
@@ -182,6 +183,10 @@ impl<'a> Sender<'a> {
                 }
                 Outcome::Wrong(wrong) => wrong,
             };
+            corrections += 1;
+            if corrections >= ATTEMPTS {
+                return Err(never(anyhow!("the server and this device did not come to agree on {name}'s devices")));
+            }
             tracing::info!(
                 missing = wrong.missing_devices.len(),
                 gone = wrong.extra_devices.len(),
@@ -197,7 +202,6 @@ impl<'a> Sender<'a> {
                 self.start_sessions(to, Some(&fresh)).await?;
             }
         }
-        Err(never(anyhow!("the server and this device did not come to agree on {name}'s devices")))
     }
 
     async fn send_unsealed(

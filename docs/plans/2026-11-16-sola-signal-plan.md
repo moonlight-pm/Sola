@@ -141,6 +141,24 @@ leaves when there is a connection, across restarts.
   classing only. Applied (edf147c4ff5d): at the
   restart the six rows that waited (two messages) went, sealed, on the new
   connection.
+- 2026-12-21 (Joshua: "sending to one of my contacts is failing ... 'Not
+  sent' with a 'Try again' button that does nothing", Meko Kifer): Meko's
+  identity key rotated on 2026-12-20 (`40c0f708-6b79-4c5e-9c60-1441b2160251`).
+  `save_identity` saved the new key in `identities` when messages arrived
+  from Meko's new devices (`.1`, `.2`), but did not archive Meko's older
+  sibling device sessions (`.3`, `.6`), which stayed active with the old
+  remote identity key. Every subsequent 1:1/group send and **Try Again**
+  click called `message_encrypt` on `.3`, failed locally with
+  `UntrustedIdentity` in <1 ms before reaching the server, and flipped
+  status back from `Sending` to `Failed` before the UI's 120 ms settle
+  tick. `ProtocolStore::save_identity` now archives all active sessions
+  for that address whose remote identity key no longer matches (keeping
+  archived states so delayed messages still decrypt), `open_sessions`
+  self-heals preexisting mismatched sessions in place, `Store::retry`
+  returns whether the message transitioned from `Failed` to prevent
+  duplicate enqueues, and sealed→unsealed fallback no longer spends a
+  device-correction attempt. Fixed and unit-tested (45 tests) on branch
+  `signal-identity-sessions`; awaiting approval to merge and apply.
 
 ## Not built
 
