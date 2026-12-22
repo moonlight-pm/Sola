@@ -159,7 +159,9 @@ leaves when there is a connection, across restarts.
   duplicate enqueues, and sealed→unsealed fallback no longer spends a
   device-correction attempt. Merged to master (`0a6b1822`) and applied on
   novus and canto (`pkg:sola-signal` `eae7102a49c7` from `next@0a6b1822`);
-  both restarted cleanly onto the new binary (45 unit tests pass).
+  both restarted cleanly onto the new binary (45 unit tests pass);
+  published 2026-12-22 from `master@4c82105c` as signed head
+  `pkg:sola-signal` `624c5bc8009e`, running on novus.
 
 ## Not built
 
