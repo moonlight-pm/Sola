@@ -168,6 +168,18 @@ pub enum Msg {
     },
     /// Result of an `iced::clipboard::read` kicked off by a URL-bar paste.
     UrlPasted(Option<String>),
+    /// Result of an `iced::clipboard::read` kicked off by a find-bar paste.
+    FindPasted(Option<String>),
+    /// Live focus check on the find field before routing Cut/Copy/Paste/Select All.
+    FindEditFocus {
+        cmd: EditCmd,
+        focused: bool,
+    },
+    /// Result of an Edit action (Cut/Copy/Paste/Select All) applied to the find field.
+    FindEdited {
+        cmd: EditCmd,
+        done: Option<MenuEdited>,
+    },
     /// A desk-menu vault value for the page in this tab, redeemed.
     DeskRedeemed(TabId, Result<sola_kit::desk_menu::Secret, sola_kit::desk_menu::VaultError>),
     /// Result of an `iced::clipboard::read` for paste into page content.
@@ -1557,6 +1569,11 @@ impl<E: Engine> App<E> {
                         EditCmd::Undo | EditCmd::Redo => Task::none(),
                     };
                 }
+                if self.find_open {
+                    return crate::integration::find_bar_is_focused(move |focused| {
+                        Msg::FindEditFocus { cmd, focused }
+                    });
+                }
                 return self.edit_page(cmd);
             }
             Msg::EditHistory {
@@ -1594,6 +1611,52 @@ impl<E: Engine> App<E> {
                 self.url_field = s.clone();
                 // Restore: smithay receive can drop the original offer.
                 return iced::clipboard::write(s);
+            }
+            Msg::FindEditFocus { cmd, focused } => {
+                self.find_field_focused = focused;
+                if !focused {
+                    return self.edit_page(cmd);
+                }
+                tracing::debug!(?cmd, "edit → find bar");
+                return match cmd {
+                    EditCmd::Paste => iced::clipboard::read().map(Msg::FindPasted),
+                    EditCmd::Copy => edit_focused(MenuEdit::Copy)
+                        .map(move |done| Msg::FindEdited { cmd, done }),
+                    EditCmd::Cut => edit_focused(MenuEdit::Cut)
+                        .map(move |done| Msg::FindEdited { cmd, done }),
+                    EditCmd::SelectAll => edit_focused(MenuEdit::SelectAll)
+                        .map(move |done| Msg::FindEdited { cmd, done }),
+                    EditCmd::Undo | EditCmd::Redo => Task::none(),
+                };
+            }
+            Msg::FindPasted(text) => {
+                let Some(s) = crate::util::usable_clipboard_text(text) else {
+                    return Task::none();
+                };
+                // Restore: a smithay receive can drop the original offer.
+                return Task::batch([
+                    edit_focused(MenuEdit::Paste(s.clone())).map(|done| Msg::FindEdited {
+                        cmd: EditCmd::Paste,
+                        done,
+                    }),
+                    iced::clipboard::write(s),
+                ]);
+            }
+            Msg::FindEdited { cmd, done } => {
+                let Some(done) = done else {
+                    self.find_field_focused = false;
+                    return self.edit_page(cmd);
+                };
+                let mut tasks = Vec::new();
+                if done.id.as_ref() == Some(&crate::integration::find_input_id()) {
+                    if let Some(value) = done.value {
+                        tasks.push(self.update(Msg::FindInput(value)));
+                    }
+                }
+                if let Some(copied) = done.copied.filter(|t| !t.is_empty()) {
+                    tasks.push(iced::clipboard::write(copied));
+                }
+                return Task::batch(tasks);
             }
             Msg::DeskRedeemed(tab, value) => self.desk_redeemed(tab, value),
             Msg::PageOffer(offer) => {
@@ -2803,19 +2866,25 @@ impl<E: Engine> App<E> {
             .unwrap()
             .drain(..)
             .collect();
-        if let Some(last) = evs.last().copied() {
+        if let Some(last) = evs
+            .into_iter()
+            .filter(|r| r.tab_id == 0 || r.tab_id == self.cached_active.0)
+            .last()
+        {
             self.find_count = last.count;
             self.find_ordinal = last.ordinal;
         }
     }
 
     fn begin_find(&mut self) {
-        // ⌘F from the omnibox moves focus here; the omnibox must not keep
-        // claiming Enter (the key route follows URL_BAR_FOCUSED).
+        // ⌘F from the omnibox or page moves focus here; the omnibox must not
+        // keep claiming Enter (the key route follows URL_BAR_FOCUSED), and CEF
+        // must drop its in-page input caret while the find field owns keys.
         self.set_url_bar_focused(false);
         self.find_open = true;
         self.find_field_focused = true;
         FIND_OPEN.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(Cmd::Focus(false));
     }
 
     fn focus_find(&self) -> Task<Msg> {
@@ -2846,6 +2915,7 @@ impl<E: Engine> App<E> {
         self.find_ordinal = 0;
         FIND_OPEN.store(false, Ordering::Relaxed);
         let _ = self.cmd_tx.send(Cmd::StopFind { clear: true });
+        let _ = self.cmd_tx.send(Cmd::Focus(true));
     }
 
     fn find_step(&mut self, forward: bool) -> Task<Msg> {
@@ -2878,7 +2948,7 @@ impl<E: Engine> App<E> {
         });
     }
 
-    fn view_find_bar(&self) -> Element<'_, Msg> {
+    pub(crate) fn view_find_bar(&self) -> Element<'_, Msg> {
         use sola_kit::components::style::{
             chrome_surface, HAIRLINE_STRONG_A, RADIUS_MD, SPACE_MD, SPACE_SM, hairline_on,
         };

@@ -458,6 +458,17 @@ where
     .map(to_msg)
 }
 
+/// Query the find-bar input's live focus state (mounted whenever `find_open`).
+pub(crate) fn find_bar_is_focused<F>(to_msg: F) -> Task<Msg>
+where
+    F: Fn(bool) -> Msg + Send + 'static,
+{
+    iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::is_focused(
+        find_input_id(),
+    ))
+    .map(to_msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

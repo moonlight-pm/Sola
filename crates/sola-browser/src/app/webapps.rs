@@ -141,10 +141,9 @@ pub fn app_menu(app: &Application, adopt: bool) -> AppMenuPayload {
         MenuItem::Divider,
         action(ACTION_QUIT, format!("Quit {}", app.label), Some(KeyCode::Q.meta())),
     ]);
-    // Undo through Select All: a web app has no find bar.
+    // Full Edit menu (Undo through Find Previous), matching Browser.
     let edit = EDIT_MENU_ITEMS
         .iter()
-        .take(6)
         .map(|(id, label, chord)| action(id, (*label).into(), Some(*chord)))
         .collect();
     AppMenuPayload {
@@ -509,9 +508,13 @@ impl<E: Engine> App<E> {
                 Task::none()
             }
             ACTION_QUIT => self.quit_app(app_id),
-            // Reload and Edit act on the active page: the app's, since its
-            // window has the keys.
-            other => integration::run_intent(self, integration::intent_for_menu_action(other)),
+            // Reload, Edit, and Find act on the app's page.
+            other => {
+                if let Some(t) = tab.filter(|&t| t != self.cached_active) {
+                    self.switch_active_tab(t);
+                }
+                integration::run_intent(self, integration::intent_for_menu_action(other))
+            }
         }
     }
 
@@ -762,10 +765,19 @@ impl<E: Engine> App<E> {
         let webview = Shader::new(E::make_program(slot.clone()))
             .width(Length::Fill)
             .height(Length::Fill);
-        let webview = crate::cef::page_ime::page_ime(webview, slot, active && modal.is_none());
+        let webview = crate::cef::page_ime::page_ime(
+            webview,
+            slot,
+            active && modal.is_none() && !self.find_field_focused,
+        );
+        let page_view: Element<'_, Msg> = if active && self.find_open {
+            stack![webview, self.view_find_bar()].into()
+        } else {
+            webview.into()
+        };
         let canvas = self.theme.extended_palette().background.base.color;
         let canvas = iced::Color { a: 1.0, ..canvas };
-        let page: Element<'_, Msg> = container(webview)
+        let page: Element<'_, Msg> = container(page_view)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_t: &iced::Theme| container::Style {
@@ -1037,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_the_apps_name_and_no_find() {
+    fn the_menu_has_the_apps_name_and_find() {
         let app = Application {
             app_id: "web-1".into(),
             label: "Slack".into(),
@@ -1055,8 +1067,28 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ids, ["undo", "redo", "cut", "copy", "paste", "select_all"]);
+        assert_eq!(
+            ids,
+            [
+                "undo",
+                "redo",
+                "cut",
+                "copy",
+                "paste",
+                "select_all",
+                "find",
+                "find-next",
+                "find-prev",
+            ]
+        );
+        let keys = integration::menu_keys(&menu);
+        assert!(keys.contains(&(integration::ACTION_FIND.into(), Some(KeyCode::F.meta()))));
+        assert!(keys.contains(&(integration::ACTION_FIND_NEXT.into(), Some(KeyCode::G.meta()))));
+        assert!(keys.contains(&(
+            integration::ACTION_FIND_PREV.into(),
+            Some(KeyCode::G.meta_shift())
+        )));
         let kept = integration::menu_keys(&sola_kit::keys::apply(&menu));
-        assert_eq!(kept, integration::menu_keys(&menu));
+        assert_eq!(kept, keys);
     }
 }

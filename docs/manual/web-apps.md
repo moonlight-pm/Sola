@@ -38,13 +38,16 @@ The titlebar shows the app's name and its menus:
 | Menu | Items |
 |---|---|
 | *App name* | New Window (⌘N) · Adopt Workspace (only on a workspace whose profile the window does not run) · Open in Browser · Copy Link · Reload (⌘R) · Close Window (⌘W) · Remove Web App… · Quit *name* (⌘Q) |
-| Edit | Cut · Copy · Paste · Select All (⌘X / ⌘C / ⌘V / ⌘A) |
+| Edit | Undo · Redo · Cut · Copy · Paste · Select All · Find · Find Next · Find Previous (⌘Z / ⌘⇧Z / ⌘X / ⌘C / ⌘V / ⌘A / ⌘F / ⌘G / ⌘⇧G) |
 | Window | The Window menu every Sola application has |
 
 - **Open in Browser** opens the app's current page as a Browser page
   beside it, on the same profile.
 - **Copy Link** copies the address of the page in this window, since a web
   app has no location bar.
+- **Find in page**: ⌘F (or Edit → **Find**) opens the floating find bar
+  over the page, matching Browser (`Enter` or ⌘G for next match, ⌘⇧G for
+  previous, Escape or **×** to close).
 - **Close Window** closes this window of the app; **Quit** *name* closes
   all of them. Browser itself ends only when those were its last windows. Opening the app again brings back every window it had when you quit it, at the pages they showed, each on the profile it ran.
 
@@ -147,7 +150,7 @@ sign-in stays).
 
 ## Limits
 
-- An app's window has no location bar, no find bar, no vault or
+- An app's window has no location bar, no vault or
   downloads button, and no Developer Tools. **Open in Browser** for
   those. A right-click opens the page's right-click menu
   ([Browser](sola-browser.md#page-menu)) without **Wrap This Page…**,
