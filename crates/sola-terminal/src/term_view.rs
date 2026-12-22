@@ -512,8 +512,11 @@ pub struct TermView<'a, Message> {
     /// Emitted in place of `on_scroll` when the wheel leaves the bottom, for
     /// a pane whose scrollback tmux keeps whole: `App` clears the cache as
     /// for `on_scroll`, and refills the scrollback from tmux
-    /// ([`crate::history`]). `None`: scrollback is only our grid's.
-    pub on_history: Option<Message>,
+    /// ([`crate::history`]). Receives the upward lines that could not yet be
+    /// applied because the local grid had too little history, so `App` can
+    /// scroll by them once tmux's history lands. `None`: scrollback is only
+    /// our grid's.
+    pub on_history: Option<Box<dyn Fn(i32) -> Message + 'a>>,
     /// Builds the message that opens a URL in the default browser. Fired on a
     /// plain left-click (no drag) over a detected link.
     pub on_open_url: Box<dyn Fn(String) -> Message + 'a>,
@@ -912,11 +915,14 @@ impl<Message: Clone> canvas::Program<Message> for TermView<'_, Message> {
                         // `scroll_display` clamps to [0, history_size], so
                         // over-scrolling either end is a harmless no-op.
                         let mut term = self.term.lock();
-                        let leaving = n > 0 && term.grid().display_offset() == 0;
+                        let before = term.grid().display_offset();
+                        let leaving = n > 0 && before == 0;
                         term.scroll_display(Scroll::Delta(n));
+                        let moved = term.grid().display_offset().saturating_sub(before) as i32;
+                        let unapplied = (n - moved).max(0);
                         drop(term);
                         let msg = match &self.on_history {
-                            Some(history) if leaving => history.clone(),
+                            Some(history) if leaving => history(unapplied),
                             _ => self.on_scroll.clone(),
                         };
                         Some(canvas::Action::publish(msg).and_capture())
@@ -1668,6 +1674,7 @@ mod tests {
         Selected,
         Open(String),
         Pty(Vec<u8>),
+        History(i32),
         Other,
     }
 
@@ -1694,6 +1701,10 @@ mod tests {
         }
 
         fn update(&mut self, event: Event, at: Point) -> Option<Out> {
+            self.update_with_history(event, at, false)
+        }
+
+        fn update_with_history(&mut self, event: Event, at: Point, with_history: bool) -> Option<Out> {
             let view = TermView {
                 term: self.emulator.term(),
                 cursor_snap: self.emulator.cursor_snap(),
@@ -1705,7 +1716,7 @@ mod tests {
                 active: true,
                 on_select: Out::Selected,
                 on_scroll: Out::Other,
-                on_history: None,
+                on_history: with_history.then(|| Box::new(Out::History) as Box<dyn Fn(i32) -> Out>),
                 on_open_url: Box::new(Out::Open),
                 on_wheel_pty: Box::new(|_| Out::Other),
                 on_mouse_pty: Box::new(Out::Pty),
@@ -1898,5 +1909,29 @@ mod tests {
             pane.release(6, 0),
             Some(Out::Open("https://example.com/x".into()))
         );
+    }
+
+    #[test]
+    fn wheel_up_reports_unapplied_lines_when_local_history_is_empty() {
+        let mut pane = Pane::new(b"hello");
+        let wheel_up = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        });
+        // Local grid has no scrollback yet: all 3 lines are unapplied so the app
+        // can scroll by them once tmux's history arrives.
+        assert_eq!(
+            pane.update_with_history(wheel_up.clone(), cell(0, 0), true),
+            Some(Out::History(3))
+        );
+
+        // Once history is populated, scrolling up moves locally immediately and
+        // unapplied is 0.
+        let history = crate::history::History::parse("a\nb\nc\nd\n", 80);
+        assert!(history.replace(&mut pane.emulator.term().lock()));
+        assert_eq!(
+            pane.update_with_history(wheel_up, cell(0, 0), true),
+            Some(Out::History(0))
+        );
+        assert_eq!(pane.emulator.term().lock().grid().display_offset(), 3);
     }
 }

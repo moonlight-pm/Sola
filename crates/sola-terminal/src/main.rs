@@ -174,6 +174,9 @@ struct App {
     wheel_burst: HashMap<String, WheelBurst>,
     /// The desk menu open on a pane.
     desk: desk::PaneMenu,
+    /// In-flight tmux history fetches per pane, holding any upward scroll
+    /// lines that could not yet be applied while the local grid was empty.
+    history_pending: HashMap<String, i32>,
 }
 
 /// Accumulated mouse-mode wheel reports awaiting a paced flush.
@@ -214,7 +217,7 @@ enum Msg {
     Scrolled(String),
     /// The wheel left the bottom of this pane: its scrollback comes again
     /// from tmux, which keeps it whole ([`sola_terminal::history`]).
-    History(String),
+    History(String, i32),
     HistoryFetched(String, Result<std::sync::Arc<sola_terminal::history::History>, String>),
     /// Plain left-click on a URL; open it in sola-browser.
     OpenUrl(String),
@@ -291,6 +294,7 @@ impl App {
             float: sola_kit::FloatState::new(APP_ID),
             wheel_burst: HashMap::new(),
             desk: desk::PaneMenu::default(),
+            history_pending: HashMap::new(),
         };
         // After the first update the bus subscription is live; expand to
         // the full topic set and restore the saved tabs.
@@ -443,26 +447,46 @@ impl App {
                 Task::none()
             }
             Msg::Scrolled(pane) => {
+                if let Some(pending) = self.history_pending.get_mut(&pane) {
+                    if self
+                        .tabs
+                        .pane_runtime(&pane)
+                        .is_some_and(|rt| rt.emulator.term().lock().grid().display_offset() == 0)
+                    {
+                        *pending = 0;
+                    }
+                }
                 self.tabs.clear_pane_cache(&pane);
                 Task::none()
             }
-            Msg::History(pane) => {
+            Msg::History(pane, unapplied) => {
                 self.tabs.clear_pane_cache(&pane);
+                if let Some(pending) = self.history_pending.get_mut(&pane) {
+                    *pending = pending.saturating_add(unapplied);
+                    return Task::none();
+                }
                 let (Some(rt), Some(meta)) = (self.tabs.pane_runtime(&pane), self.tabs.pane_meta(&pane))
                 else {
                     return Task::none();
                 };
                 let cols = alacritty_terminal::grid::Dimensions::columns(rt.emulator.term().lock().grid());
                 let session = meta.tmux_session.clone();
+                self.history_pending.insert(pane.clone(), unapplied);
                 Task::perform(
                     sola_terminal::history::fetch(cols, move || tmux::capture_history(&session)),
                     move |got| Msg::HistoryFetched(pane.clone(), got),
                 )
             }
             Msg::HistoryFetched(pane, got) => {
+                let pending = self.history_pending.remove(&pane).unwrap_or(0);
                 match (got, self.tabs.pane_runtime(&pane)) {
                     (Ok(history), Some(rt)) => {
-                        if history.replace(&mut rt.emulator.term().lock()) {
+                        let term = rt.emulator.term();
+                        let mut guard = term.lock();
+                        if history.replace(&mut guard) {
+                            if pending > 0 {
+                                guard.scroll_display(alacritty_terminal::grid::Scroll::Delta(pending));
+                            }
                             self.tabs.clear_pane_cache(&pane);
                         }
                     }
@@ -696,7 +720,10 @@ impl App {
                     active: pane_id == active_pane,
                     on_select: Msg::SelectionChanged,
                     on_scroll: Msg::Scrolled(pane_id.to_string()),
-                    on_history: Some(Msg::History(pane_id.to_string())),
+                    on_history: Some(Box::new({
+                        let pid = pane_id.to_string();
+                        move |unapplied| Msg::History(pid.clone(), unapplied)
+                    })),
                     on_open_url: Box::new(|uri| Msg::OpenUrl(uri)),
                     on_wheel_pty: Box::new({
                         let pid = pane_id.to_string();
@@ -974,6 +1001,9 @@ impl App {
                         mods.ctrl(),
                     );
                 }
+            }
+            if let Some(pending) = self.history_pending.get_mut(&pane) {
+                *pending = 0;
             }
             {
                 let term = rt.emulator.term();

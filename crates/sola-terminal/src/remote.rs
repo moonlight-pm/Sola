@@ -134,13 +134,23 @@ fn tmux(
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
-    let script = format!("{} tmux -L \"$L\" {}", pick(&format!("={session}")), sh_line(args));
+    let script = tmux_script(&socket(), &legacy_socket(), session, args);
     let out = ssh::run(ssh::batch(host, &script), stdin)?;
     if out.status.success() {
         Ok(out)
     } else {
         Err(format!("tmux on {host}: {}", ssh::reason(&out.stderr)))
     }
+}
+
+/// One single-quotable `sh` script ([`ssh::is_quotable`]) that runs
+/// `tmux -L "$L" <args>` on the socket holding `session`.
+fn tmux_script(socket: &str, legacy: &str, session: &str, args: &[&str]) -> String {
+    format!(
+        "{} tmux -L \"$L\" {}",
+        pick_on(socket, legacy, &format!("={session}")),
+        ssh_line(args)
+    )
 }
 
 /// `=session:`, the session's own pane ([`crate::tmux::pane_target`]).
@@ -262,7 +272,22 @@ fn is_word(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// `argv` as one sh command line.
+fn is_plain(arg: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c);
+    !arg.is_empty() && arg.chars().all(plain)
+}
+
+/// `argv` as one sh command line that stays single-quotable inside
+/// `ssh::batch`'s `sh -c '…'` (no `'` or `\`): plain words stay bare,
+/// anything else rides in base64 ([`ssh::word`]).
+fn ssh_line(argv: &[&str]) -> String {
+    argv.iter()
+        .map(|a| if is_plain(a) { (*a).to_string() } else { ssh::word(a) })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `argv` as one sh command line (for `attach_script`'s base64-encoded `exec`).
 fn sh_line(argv: &[&str]) -> String {
     argv.iter()
         .map(|a| sh_quote(a))
@@ -271,8 +296,7 @@ fn sh_line(argv: &[&str]) -> String {
 }
 
 fn sh_quote(arg: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c);
-    if !arg.is_empty() && arg.chars().all(plain) {
+    if is_plain(arg) {
         return arg.to_string();
     }
     format!("'{}'", arg.replace('\'', r"'\''"))
@@ -373,5 +397,43 @@ mod tests {
         assert!(!is_word("sws ws"));
         assert!(!is_word("sws;rm"));
         assert!(!is_word(""));
+    }
+
+    #[test]
+    fn history_script_is_quotable_and_passes_every_arg_literally() {
+        let args = crate::tmux::history_args("=sws-ws-grok:");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let script = tmux_script("sola-ws", "sola-ws-remote", "sws-ws-grok", &refs);
+        assert!(ssh::is_quotable(&script), "{script}");
+
+        // Simulate the remote login shell parsing `sh -c '<script>'` (as ssh::batch sends it).
+        let stub = script
+            .replace("tmux -L sola-ws has-session", "true")
+            .replace("tmux -L sola-ws-remote has-session", "false")
+            .replace("tmux -L \"$L\"", "printf \"<%s>\\n\"");
+        let outer = format!("sh -c '{stub}'");
+        let out = Command::new("sh").args(["-c", &outer]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        let want: Vec<String> = args.iter().map(|a| format!("<{a}>")).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn tmux_script_preserves_quotes_spaces_and_special_chars() {
+        let args = ["set-environment", "-t", "=sws-a", "K", "it's a\\b $HOME; #x", ""];
+        let script = tmux_script("sola-ws", "sola-ws-remote", "sws-a", &args);
+        assert!(ssh::is_quotable(&script), "{script}");
+
+        let stub = script
+            .replace("tmux -L sola-ws has-session", "true")
+            .replace("tmux -L sola-ws-remote has-session", "false")
+            .replace("tmux -L \"$L\"", "printf \"<%s>\\n\"");
+        let outer = format!("sh -c '{stub}'");
+        let out = Command::new("sh").args(["-c", &outer]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        let want: Vec<String> = args.iter().map(|a| format!("<{a}>")).collect();
+        assert_eq!(got, want);
     }
 }

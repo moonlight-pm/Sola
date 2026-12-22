@@ -233,6 +233,9 @@ struct App {
     desk: desk::PaneMenu,
     /// Sessions whose drop-down terminal shows ([`dropdown`]).
     drops: HashSet<String>,
+    /// In-flight tmux history fetches per pane, holding any upward scroll
+    /// lines that could not yet be applied while the local grid was empty.
+    history_pending: HashMap<String, i32>,
 }
 
 struct PendingWait {
@@ -266,7 +269,9 @@ enum Msg {
     Scrolled(String),
     /// The wheel left the bottom of a session's pane: its scrollback comes
     /// again from tmux, which keeps it whole ([`sola_terminal::history`]).
-    History(String),
+    /// Carries upward scroll lines still unapplied when the local grid had
+    /// too little history.
+    History(String, i32),
     HistoryFetched(String, Result<Arc<sola_terminal::history::History>, String>),
     OpenUrl(String),
     WheelToPty(String, Vec<u8>),
@@ -551,6 +556,7 @@ impl App {
             local_busy: false,
             desk: desk::PaneMenu::default(),
             drops: HashSet::new(),
+            history_pending: HashMap::new(),
         };
         app.link_hosts();
         app.sync_all_rows();
@@ -662,7 +668,7 @@ impl App {
         match msg {
             Msg::PtyOutput(id)
             | Msg::Scrolled(id)
-            | Msg::History(id)
+            | Msg::History(id, _)
             | Msg::HistoryFetched(id, _)
             | Msg::MouseToPty(id, _) => self.touch_pane(id),
             Msg::Osc(id, _) => self.touch_pane(&self.resolve_pane(id).unwrap_or_default()),
@@ -922,15 +928,24 @@ impl App {
             }
             Msg::Scrolled(id) => {
                 if let Some(rt) = self.runtimes.get(&id) {
+                    if let Some(pending) = self.history_pending.get_mut(&id) {
+                        if rt.emulator.term().lock().grid().display_offset() == 0 {
+                            *pending = 0;
+                        }
+                    }
                     rt.cache.clear();
                 }
                 Task::none()
             }
-            Msg::History(id) => {
+            Msg::History(id, unapplied) => {
                 let Some(rt) = self.runtimes.get(&id) else {
                     return Task::none();
                 };
                 rt.cache.clear();
+                if let Some(pending) = self.history_pending.get_mut(&id) {
+                    *pending = pending.saturating_add(unapplied);
+                    return Task::none();
+                }
                 let cols = alacritty_terminal::grid::Dimensions::columns(rt.emulator.term().lock().grid());
                 let tmux = match self.pane_tmux(&id) {
                     Ok(t) => t,
@@ -939,15 +954,22 @@ impl App {
                         return Task::none();
                     }
                 };
+                self.history_pending.insert(id.clone(), unapplied);
                 Task::perform(
                     sola_terminal::history::fetch(cols, move || tmux.capture_history()),
                     move |got| Msg::HistoryFetched(id.clone(), got),
                 )
             }
             Msg::HistoryFetched(id, got) => {
+                let pending = self.history_pending.remove(&id).unwrap_or(0);
                 match (got, self.runtimes.get(&id)) {
                     (Ok(history), Some(rt)) => {
-                        if history.replace(&mut rt.emulator.term().lock()) {
+                        let term = rt.emulator.term();
+                        let mut guard = term.lock();
+                        if history.replace(&mut guard) {
+                            if pending > 0 {
+                                guard.scroll_display(alacritty_terminal::grid::Scroll::Delta(pending));
+                            }
                             rt.cache.clear();
                         }
                     }
@@ -1404,7 +1426,11 @@ impl App {
             on_select: Msg::SelectionChanged,
             on_scroll: Msg::Scrolled(pane_id.to_string()),
             // A drop-down's tmux is another session; it keeps our scrollback.
-            on_history: dropdown::tab_of(pane_id).is_none().then(|| Msg::History(pane_id.to_string())),
+            on_history: dropdown::tab_of(pane_id).is_none().then(|| {
+                let pid = pane_id.to_string();
+                Box::new(move |unapplied| Msg::History(pid.clone(), unapplied))
+                    as Box<dyn Fn(i32) -> Msg>
+            }),
             on_open_url: Box::new(Msg::OpenUrl),
             on_wheel_pty: Box::new({
                 let pid = pane_id.to_string();
@@ -3097,6 +3123,9 @@ impl App {
         }) else {
             return Task::none();
         };
+        if let Some(pending) = self.history_pending.get_mut(&pane) {
+            *pending = 0;
+        }
         {
             let term = rt.emulator.term();
             let mut guard = term.lock();
