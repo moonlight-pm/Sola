@@ -573,7 +573,13 @@ the desk's theme, light or dark.
 | ⌘Z / ⌘⇧Z | Edit → **Undo** / **Redo** (in the focused field, else the page) |
 | ⌘X / ⌘C / ⌘V / ⌘A | Edit → **Cut** / **Copy** / **Paste** / **Select All** |
 | ⌘F / ⌘G / ⌘⇧G | Edit → **Find** / **Find Next** / **Find Previous** |
+| Ctrl+A / Ctrl+E | Move caret to beginning / end of line in editable page fields |
+| Ctrl+F / Ctrl+B | Move caret forward / backward one character in editable page fields |
+| Ctrl+N / Ctrl+P | Move caret down / up one line in editable page fields |
+| Ctrl+K | Kill from caret to end of line in editable page fields |
 | Escape | Stop the load |
+
+Emacs editing keys (`Ctrl+A/E/F/B/N/P/K`) run only when focus is inside an editable element (`<input>`, `<textarea>`, `contenteditable`, including Shadow DOM and frames); a page that calls `preventDefault()` on `keydown` (such as a web terminal or custom editor) keeps its own binding.
 
 Browser → **Wrap This Page…** and **Adopt Workspace** have no key.
 
