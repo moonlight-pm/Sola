@@ -157,8 +157,9 @@ leaves when there is a connection, across restarts.
   self-heals preexisting mismatched sessions in place, `Store::retry`
   returns whether the message transitioned from `Failed` to prevent
   duplicate enqueues, and sealed→unsealed fallback no longer spends a
-  device-correction attempt. Fixed and unit-tested (45 tests) on branch
-  `signal-identity-sessions`; awaiting approval to merge and apply.
+  device-correction attempt. Merged to master (`0a6b1822`) and applied on
+  novus and canto (`pkg:sola-signal` `eae7102a49c7` from `next@0a6b1822`);
+  both restarted cleanly onto the new binary (45 unit tests pass).
 
 ## Not built
 
