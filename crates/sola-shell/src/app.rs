@@ -1,7 +1,7 @@
 //! Shell — central state for the iced shell. Bus dispatch lives in
 //! `bus.rs`; per-window handlers are filled in by tasks 5-10.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -533,9 +533,10 @@ pub struct Shell {
     pub net_up_hist: crate::stats::History,
     pub gpu_hist: crate::stats::History,
     pub vram_hist: crate::stats::History,
-    /// Last `Topic::MailStatus` inbox unread. Chip shows only when mail
-    /// is mapped and this is `Some(n)` with `n > 0`.
-    pub inbox_unread: Option<u32>,
+    /// Last unread count per app (`Topic::MailStatus`, `Topic::AppUnread`),
+    /// keyed by lowercase `app_id`. A badge shows only while the app is mapped
+    /// and its count is > 0.
+    pub app_unread: BTreeMap<String, u32>,
     /// The vault is unlocked (`Topic::VaultState`): the flower menu has
     /// Lock Vault.
     pub vault_unlocked: bool,
@@ -672,7 +673,7 @@ impl Shell {
             net_up_hist: crate::stats::History::new(60),
             gpu_hist: crate::stats::History::new(60),
             vram_hist: crate::stats::History::new(60),
-            inbox_unread: None,
+            app_unread: BTreeMap::new(),
             vault_unlocked: false,
             calendar_agenda: None,
             calendar_event_pending: None,
@@ -972,16 +973,38 @@ impl Shell {
         self.emit_composition();
     }
 
-    pub fn mail_is_mapped(&self) -> bool {
+    pub fn app_is_mapped(&self, app_id: &str) -> bool {
         self.known_windows
             .iter()
-            .any(|w| w.app_id.eq_ignore_ascii_case("sola-mail"))
+            .any(|w| w.app_id.eq_ignore_ascii_case(app_id))
     }
 
-    /// Unread to show in the menubar, if any.
+    pub fn mail_is_mapped(&self) -> bool {
+        self.app_is_mapped(MAIL_APP)
+    }
+
+    /// Unread count to show in the menubar for `app_id`, if any.
+    pub fn app_unread_badge(&self, app_id: &str) -> Option<u32> {
+        let n = self
+            .app_unread
+            .get(&app_id.to_ascii_lowercase())
+            .copied()
+            .filter(|n| *n > 0)?;
+        self.app_is_mapped(app_id).then_some(n)
+    }
+
+    /// Unread to show in the menubar for Mail, if any.
     pub fn mail_unread_badge(&self) -> Option<u32> {
-        let n = self.inbox_unread.filter(|n| *n > 0)?;
-        if self.mail_is_mapped() { Some(n) } else { None }
+        self.app_unread_badge(MAIL_APP)
+    }
+
+    /// Mapped apps with a non-zero unread count, in stable order for the
+    /// right side of the notifications island.
+    pub fn unread_badges(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.app_unread
+            .iter()
+            .filter(|(app_id, count)| **count > 0 && self.app_is_mapped(app_id))
+            .map(|(app_id, count)| (app_id.as_str(), *count))
     }
 
     /// An app's icon: its catalog entry's (a Sola app's glyph, a web app's
@@ -1007,15 +1030,12 @@ impl Shell {
         self.notify.light(app_id, newest);
     }
 
-    /// The lit apps the island shows, left to right: each one still with a
-    /// window, mail last (it is there for its count too).
+    /// The lit apps the island shows as bare icons, left to right: each one
+    /// still with a window and without an unread badge of its own (those are
+    /// drawn with their count at the right of the island).
     pub fn lit_apps(&self) -> impl Iterator<Item = &crate::notify::Lit> {
         self.notify.lit.iter().filter(|l| {
-            l.app_id != MAIL_APP
-                && self
-                    .known_windows
-                    .iter()
-                    .any(|w| w.app_id.eq_ignore_ascii_case(&l.app_id))
+            self.app_unread_badge(&l.app_id).is_none() && self.app_is_mapped(&l.app_id)
         })
     }
 
@@ -3338,7 +3358,7 @@ mod pending_launch_tests {
             net_up_hist: crate::stats::History::new(60),
             gpu_hist: crate::stats::History::new(60),
             vram_hist: crate::stats::History::new(60),
-            inbox_unread: None,
+            app_unread: BTreeMap::new(),
             vault_unlocked: false,
             calendar_agenda: None,
             calendar_event_pending: None,
@@ -4219,7 +4239,7 @@ mod hide_tests {
             net_up_hist: crate::stats::History::new(60),
             gpu_hist: crate::stats::History::new(60),
             vram_hist: crate::stats::History::new(60),
-            inbox_unread: None,
+            app_unread: BTreeMap::new(),
             vault_unlocked: false,
             calendar_agenda: None,
             calendar_event_pending: None,
@@ -4637,6 +4657,77 @@ mod hide_tests {
         shell.bus_set_focus("sola-mail");
         assert!(shell.notify.lit(MAIL_APP).is_none());
         assert_eq!(shell.mail_unread_badge(), Some(4));
+        // Reading all mail elsewhere clears the badge and any light.
+        shell.bus_set_focus("sola-terminal");
+        deliver(&mut shell, status(5), true);
+        assert!(shell.notify.lit(MAIL_APP).is_some());
+        deliver(&mut shell, status(0), true);
+        assert!(shell.notify.lit(MAIL_APP).is_none());
+        assert_eq!(shell.mail_unread_badge(), None);
+    }
+
+    #[test]
+    fn signal_unread_badge_shows_count_and_clears_on_remote_read() {
+        use sola_bus::topics::{AppNotification, AppUnread, NotificationDismiss, Topic};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _rt = rt.enter();
+        let mut shell = test_shell(
+            vec![
+                win(2, "sola-terminal", "Terminal"),
+                win(6, "sola-signal", "Signal"),
+            ],
+            Some("sola-terminal"),
+            &["sola-terminal", "sola-signal"],
+        );
+        let unread = |n| {
+            Topic::AppUnread(AppUnread {
+                app_id: "sola-signal".into(),
+                unread: n,
+            })
+        };
+        // First heard with 2 unread: badge shows count, not lit in accent.
+        deliver(&mut shell, unread(2), true);
+        assert_eq!(shell.app_unread_badge("sola-signal"), Some(2));
+        assert!(shell.notify.lit("sola-signal").is_none());
+
+        // New message arrives: count goes up, notification card pops, icon is lit
+        // with its count (not duplicated as a bare icon).
+        deliver(&mut shell, unread(3), true);
+        deliver(
+            &mut shell,
+            Topic::AppNotification(AppNotification {
+                tag: Some("conversation:5".into()),
+                ..note("m1", "sola-signal")
+            }),
+            false,
+        );
+        assert_eq!(shell.app_unread_badge("sola-signal"), Some(3));
+        assert!(shell.notify.lit("sola-signal").is_some());
+        assert!(lit(&shell).is_empty());
+        assert_eq!(shell.notify.live.len(), 1);
+
+        // Read conversation 5 on another device: its card and accent light clear,
+        // remaining 2 unread messages stay in the count badge.
+        deliver(
+            &mut shell,
+            Topic::NotificationDismiss(NotificationDismiss {
+                app_id: "sola-signal".into(),
+                tag: Some("conversation:5".into()),
+            }),
+            false,
+        );
+        deliver(&mut shell, unread(2), true);
+        assert!(shell.notify.live.is_empty());
+        assert!(shell.notify.lit("sola-signal").is_none());
+        assert_eq!(shell.app_unread_badge("sola-signal"), Some(2));
+
+        // Read everything else on another device: count drops to 0 and badge hides.
+        deliver(&mut shell, unread(0), true);
+        assert_eq!(shell.app_unread_badge("sola-signal"), None);
+        assert!(shell.notify.lit("sola-signal").is_none());
     }
 
     #[test]

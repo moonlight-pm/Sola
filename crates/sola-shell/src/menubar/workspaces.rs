@@ -72,7 +72,7 @@ pub fn islands(shell: &Shell) -> Option<Element<'_, Msg>> {
             .spacing(GAP)
             .align_y(Alignment::Center);
             if let Some(mark) = waiting(shell, i) {
-                body = body.push(mark_view(mark, accent));
+                body = body.push(mark_view(shell, mark, accent));
             }
             body = body.push(cycle_dot(i, !shell.workspace_skipped(&ws.id), accent));
             let open = here && shell.workspace_menu_open();
@@ -103,10 +103,10 @@ fn waiting(shell: &Shell, index: usize) -> Option<Mark> {
         .flatten()
 }
 
-fn mark_view(mark: Mark, accent: Color) -> Element<'static, Msg> {
+fn mark_view(shell: &Shell, mark: Mark, accent: Color) -> Element<'static, Msg> {
     match mark {
         Mark::Waiting => status_mark(SidebarIndicator::Waiting),
-        Mark::Unread => icon_colored("lucide/mail", MARK as u16, accent).into(),
+        Mark::Unread(app_id) => icon_colored(shell.app_icon(&app_id), MARK as u16, accent).into(),
     }
 }
 

@@ -1,8 +1,8 @@
 //! The tab bar's head: the showing workspace's name, a menu of the
 //! workspaces (show one, New, Rename, Move, Delete). It took the place of
 //! the top row's workspace pills. Right, what needs you on another
-//! workspace: a diamond where a tab waits on a decision, a dot where a Mail
-//! window has unread mail.
+//! workspace: a diamond where a tab waits on a decision, a dot where an
+//! app (Mail, Signal, …) has unread messages.
 
 use iced::widget::{Space, button, container, row, text};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Theme};
@@ -30,10 +30,10 @@ const CHEVRON_A: f32 = 0.55;
 const DOT: f32 = 6.0;
 
 /// What another workspace shows in the head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mark {
     Waiting,
-    Unread,
+    Unread(String),
 }
 
 pub fn view(shell: &Shell) -> Element<'_, Msg> {
@@ -123,7 +123,7 @@ fn elsewhere(shell: &Shell) -> Option<Mark> {
     if marks.contains(&Mark::Waiting) {
         Some(Mark::Waiting)
     } else {
-        marks.first().copied()
+        marks.into_iter().next()
     }
 }
 
@@ -131,11 +131,11 @@ fn elsewhere(shell: &Shell) -> Option<Mark> {
 fn mark_view(shell: &Shell, mark: Mark) -> Element<'static, Msg> {
     match mark {
         Mark::Waiting => status_mark(SidebarIndicator::Waiting),
-        Mark::Unread => dot(shell.theme.extended_palette().primary.base.color),
+        Mark::Unread(_) => dot(shell.theme.extended_palette().primary.base.color),
     }
 }
 
-/// What workspace `index` has waiting: a decision outranks unread mail.
+/// What workspace `index` has waiting: a decision outranks unread messages.
 pub(crate) fn mark(shell: &Shell, index: usize) -> Option<Mark> {
     let windows = shell.tabs.windows_on(index);
     let waiting = windows.iter().any(|w| {
@@ -148,13 +148,17 @@ pub(crate) fn mark(shell: &Shell, index: usize) -> Option<Mark> {
     if waiting {
         return Some(Mark::Waiting);
     }
-    let mail_here = windows.iter().any(|w| {
-        shell
-            .known_windows
-            .iter()
-            .any(|k| k.window_id == *w && k.app_id == "sola-mail")
-    });
-    (mail_here && shell.mail_unread_badge().is_some()).then_some(Mark::Unread)
+    windows
+        .iter()
+        .find_map(|w| {
+            let app_id = shell
+                .known_windows
+                .iter()
+                .find(|k| k.window_id == *w)
+                .map(|k| k.app_id.as_str())?;
+            shell.app_unread_badge(app_id).map(|_| app_id.to_string())
+        })
+        .map(Mark::Unread)
 }
 
 fn dot(color: Color) -> Element<'static, Msg> {

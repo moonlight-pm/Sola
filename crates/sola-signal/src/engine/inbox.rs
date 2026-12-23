@@ -25,6 +25,7 @@ const FETCH_UNASKED: u64 = 30 * 1024 * 1024;
 
 /// A message to tell the user of.
 pub struct Arrived {
+    pub message: Id,
     pub conversation: Id,
     pub sender: Id,
     pub text: String,
@@ -247,7 +248,7 @@ impl Inbox {
         if !ours {
             fx.receipts.push((author, timestamp));
             let text = if new.body.is_empty() { "Attachment".to_owned() } else { new.body.clone() };
-            fx.arrived.push(Arrived { conversation, sender: author, text });
+            fx.arrived.push(Arrived { message: id, conversation, sender: author, text });
         }
         Ok(())
     }
@@ -274,7 +275,7 @@ impl Inbox {
             let (binary, text, timestamp) = read;
             let Some(sender) = aci(binary.as_deref(), text.as_deref()) else { continue };
             if let Some((id, conversation)) = self.store.find_message(self.store.recipient_for(sender)?, timestamp)? {
-                self.store.read_message(id, now)?;
+                self.store.read_through(id, now)?;
                 fx.changed.insert(conversation);
             }
         }
@@ -316,10 +317,53 @@ impl Inbox {
                 sync_message::fetch_latest::Type::LocalProfile => fx.profiles.push(self.me),
                 _ => {}
             },
+            Some(S::CallEvent(call)) => self.call_event(call, fx)?,
+            Some(S::CallLogEvent(log)) => self.call_log_event(log, fx)?,
             Some(S::DeleteForMe(delete)) => self.delete_for_me(delete, fx)?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// A call was answered, observed, or deleted on another device: clear any
+    /// unread call notice in that conversation.
+    fn call_event(&self, call: sync_message::CallEvent, fx: &mut Effects) -> Result<()> {
+        use sync_message::call_event::Event;
+        if !matches!(call.event(), Event::Accepted | Event::Observed | Event::Delete) {
+            return Ok(());
+        }
+        if let Some(conversation) = self.conversation_from_bytes(call.conversation_id.as_deref())? {
+            for changed in self.store.read_notes(Some(conversation))? {
+                fx.changed.insert(changed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls were marked read or cleared on another device.
+    fn call_log_event(&self, log: sync_message::CallLogEvent, fx: &mut Effects) -> Result<()> {
+        use sync_message::call_log_event::Type;
+        let target = match log.r#type() {
+            Type::Clear | Type::MarkedAsRead => None,
+            Type::ClearInConversation | Type::MarkedAsReadInConversation => {
+                let Some(conversation) = self.conversation_from_bytes(log.conversation_id.as_deref())? else {
+                    return Ok(());
+                };
+                Some(conversation)
+            }
+        };
+        for changed in self.store.read_notes(target)? {
+            fx.changed.insert(changed);
+        }
+        Ok(())
+    }
+
+    fn conversation_from_bytes(&self, bytes: Option<&[u8]>) -> Result<Option<Id>> {
+        let Some(bytes) = bytes.filter(|b| !b.is_empty()) else { return Ok(None) };
+        if let Some(aci) = aci(Some(bytes), None) {
+            return self.direct(Some(aci));
+        }
+        self.store.group_by_identifier(bytes)?.map(|group| self.store.conversation_in(group)).transpose()
     }
 
     /// What was deleted on another of our devices goes here too.
@@ -684,5 +728,74 @@ mod tests {
         assert_eq!(body, "ask @Alice 🙂");
         assert_eq!(duration(604_800), "1 week");
         assert_eq!(duration(90), "90 seconds");
+    }
+
+    #[test]
+    fn remote_read_sync_clears_earlier_unread_and_call_notes_but_keeps_newer() {
+        let desk = desk();
+        let fx1 = desk.says(desk.alice, 100, text("first", 100));
+        let conversation = *fx1.changed.first().unwrap();
+        let call = proto::CallMessage { offer: Some(Default::default()), ..Default::default() };
+        desk.from(desk.alice, 150, proto::content::Content::CallMessage(call));
+        desk.says(desk.alice, 200, text("second", 200));
+        desk.says(desk.alice, 300, text("third", 300));
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 4);
+
+        // Reading "second" on another device (with binary ACI) clears first,
+        // the call note, and second, while leaving the newer third message unread.
+        let sync = SyncMessage {
+            read: vec![sync_message::Read {
+                sender_aci_binary: Some(ServiceId::from(desk.alice).service_id_binary()),
+                timestamp: Some(200),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fx = desk.from(desk.us, 250, proto::content::Content::SyncMessage(sync));
+        assert!(fx.changed.contains(&conversation));
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 1);
+
+        // Reading "third" clears the rest.
+        let sync = SyncMessage {
+            read: vec![sync_message::Read {
+                sender_aci: Some(desk.alice.service_id_string()),
+                timestamp: Some(300),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        desk.from(desk.us, 350, proto::content::Content::SyncMessage(sync));
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 0);
+    }
+
+    #[test]
+    fn call_event_and_retract_clear_unread() {
+        let desk = desk();
+        let call = proto::CallMessage { offer: Some(Default::default()), ..Default::default() };
+        let fx = desk.from(desk.alice, 100, proto::content::Content::CallMessage(call));
+        let conversation = *fx.changed.first().unwrap();
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 1);
+
+        // Answering the call on the phone clears the unread call notice here.
+        let event = sync_message::CallEvent {
+            conversation_id: Some(ServiceId::from(desk.alice).service_id_binary()),
+            event: Some(sync_message::call_event::Event::Accepted as i32),
+            ..Default::default()
+        };
+        let sync = SyncMessage { content: Some(sync_message::Content::CallEvent(event)), ..Default::default() };
+        let fx = desk.from(desk.us, 110, proto::content::Content::SyncMessage(sync));
+        assert!(fx.changed.contains(&conversation));
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 0);
+
+        // A message deleted for everyone before being read is no longer unread.
+        desk.says(desk.alice, 200, text("oops", 200));
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 1);
+        let delete = DataMessage {
+            delete: Some(data_message::Delete { target_sent_timestamp: Some(200) }),
+            timestamp: Some(210),
+            ..Default::default()
+        };
+        desk.says(desk.alice, 210, delete);
+        assert_eq!(desk.inbox.store.unread_total().unwrap(), 0);
     }
 }

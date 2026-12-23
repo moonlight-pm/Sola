@@ -162,6 +162,24 @@ leaves when there is a connection, across restarts.
   both restarted cleanly onto the new binary (45 unit tests pass);
   published 2026-12-22 from `master@4c82105c` as signed head
   `pkg:sola-signal` `624c5bc8009e`, running on novus.
+- 2026-12-23 (Joshua: "If i read my messages on signal (sola-signal or
+  otherwise) on one computer, the notification for sola-signal on others
+  should clear. Also, currently the sola menubar icon does not show a count
+  of unread messages, it should."; branch `signal-unread-menubar`, not
+  merged or applied yet): added `Topic::AppUnread` (sticky, keyed by
+  `app_id`) and `Topic::NotificationDismiss` (ephemeral, `app_id` +
+  optional `tag`) to `sola-bus`; generalized `sola-shell`'s top-row unread
+  badge and workspace unread mark so Signal (and Mail) show their icon +
+  unread count, and clear live desk cards and the menubar light when
+  dismissed or when unread drops to 0. `sola-signal` publishes/retracts
+  `AppUnread`, diffs unread per conversation on refresh to emit
+  `NotificationDismiss` on local or remote reads, uses `Store::read_through`
+  so `SyncMessage.read`/`viewed` also clear earlier unread messages and
+  local call notes, handles `CallEvent`/`CallLogEvent` and retracted
+  messages, sets `sender_aci_binary` on outgoing read syncs, and buffers
+  catch-up `Arrived` notifications until `ServerEvent::QueueEmpty`.
+  Verified: `cargo make build` for `sola-bus`, `sola-shell`, `sola-signal`;
+  unit tests pass (`sola-bus` 135, `sola-shell` 400, `sola-signal` 48).
 
 ## Not built
 

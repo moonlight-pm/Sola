@@ -693,7 +693,7 @@ impl Store {
         let mut db = self.db();
         let tx = db.transaction()?;
         let files = attachment_files(&tx, "message = ?1", message)?;
-        tx.execute("UPDATE messages SET deleted = 1, body = '', quote_sent_at = NULL, quote_author = NULL, quote_text = NULL WHERE id = ?1", [message])?;
+        tx.execute("UPDATE messages SET deleted = 1, unread = 0, body = '', quote_sent_at = NULL, quote_author = NULL, quote_text = NULL WHERE id = ?1", [message])?;
         tx.execute("DELETE FROM attachments WHERE message = ?1", [message])?;
         tx.execute("DELETE FROM reactions WHERE message = ?1", [message])?;
         tx.commit()?;
@@ -737,36 +737,91 @@ impl Store {
     }
 
     /// Mark what is unread in a conversation as read, starting the timers of
-    /// what disappears. Answers with each message's sender and timestamp, for
-    /// the receipts.
-    pub fn read_conversation(&self, conversation: Id, at: u64) -> Result<Vec<(Id, u64)>> {
+    /// what disappears. Answers with whether anything changed and each text
+    /// message's sender and timestamp, for read receipts and sync messages.
+    pub fn read_conversation(&self, conversation: Id, at: u64) -> Result<(bool, Vec<(Id, u64)>)> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let read = {
-            let mut query = tx.prepare("SELECT sender, sent_at FROM messages WHERE conversation = ?1 AND unread = 1")?;
+            let mut query = tx.prepare(
+                "SELECT sender, sent_at FROM messages WHERE conversation = ?1 AND unread = 1 AND kind = ?2",
+            )?;
             query
-                .query_map([conversation], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?
+                .query_map(params![conversation, Kind::Text as i64], |row| {
+                    Ok((row.get(0)?, row.get::<_, i64>(1)? as u64))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE messages SET unread = 0, expires_at = CASE WHEN expires_in > 0 AND expires_at IS NULL
                  THEN ?2 + expires_in * 1000 ELSE expires_at END
              WHERE conversation = ?1 AND unread = 1",
             params![conversation, at as i64],
         )?;
         tx.commit()?;
-        Ok(read)
+        Ok((changed > 0, read))
     }
 
-    /// Another of our devices read a message.
-    pub fn read_message(&self, message: Id, at: u64) -> Result<()> {
-        self.db().execute(
+    /// Another of our devices read a message: mark it and any earlier unread
+    /// messages in the same conversation (including local notes such as call
+    /// notices) as read, starting the timers of what disappears.
+    pub fn read_through(&self, message: Id, at: u64) -> Result<()> {
+        let db = self.db();
+        let Some((conversation, received_at)) = db
+            .query_row("SELECT conversation, received_at FROM messages WHERE id = ?1", [message], |row| {
+                Ok((row.get::<_, Id>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(());
+        };
+        db.execute(
             "UPDATE messages SET unread = 0, expires_at = CASE WHEN expires_in > 0 AND expires_at IS NULL
-                 THEN ?2 + expires_in * 1000 ELSE expires_at END
-             WHERE id = ?1",
-            params![message, at as i64],
+                 THEN ?4 + expires_in * 1000 ELSE expires_at END
+             WHERE conversation = ?1
+               AND (id = ?2 OR (unread = 1 AND (received_at < ?3 OR (received_at = ?3 AND id <= ?2))))",
+            params![conversation, message, received_at, at as i64],
         )?;
         Ok(())
+    }
+
+    /// Mark unread local notes (missed-call notices) as read in one
+    /// conversation or across all conversations. Answers with the affected
+    /// conversation ids.
+    pub fn read_notes(&self, conversation: Option<Id>) -> Result<Vec<Id>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let affected = match conversation {
+            Some(conversation) => {
+                let changed = tx.execute(
+                    "UPDATE messages SET unread = 0 WHERE conversation = ?1 AND kind = ?2 AND unread = 1",
+                    params![conversation, Kind::Note as i64],
+                )?;
+                if changed > 0 { vec![conversation] } else { Vec::new() }
+            }
+            None => {
+                let conversations = {
+                    let mut query =
+                        tx.prepare("SELECT DISTINCT conversation FROM messages WHERE kind = ?1 AND unread = 1")?;
+                    query.query_map([Kind::Note as i64], |row| row.get(0))?.collect::<rusqlite::Result<Vec<Id>>>()?
+                };
+                if !conversations.is_empty() {
+                    tx.execute("UPDATE messages SET unread = 0 WHERE kind = ?1 AND unread = 1", [Kind::Note as i64])?;
+                }
+                conversations
+            }
+        };
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    /// Whether a stored message is still unread and not retracted.
+    pub fn is_message_unread(&self, message: Id) -> Result<bool> {
+        Ok(self
+            .db()
+            .query_row("SELECT unread = 1 AND deleted = 0 FROM messages WHERE id = ?1", [message], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Remove what has disappeared by `now`. Answers with the conversations
@@ -942,7 +997,7 @@ impl Store {
     pub fn unread_total(&self) -> Result<u32> {
         Ok(self.db().query_row(
             "SELECT count(*) FROM messages m JOIN conversations c ON c.id = m.conversation
-             WHERE m.unread = 1 AND c.muted_until <= ?1",
+             WHERE m.unread = 1 AND c.archived = 0 AND c.muted_until <= ?1",
             [super::now() as i64],
             |row| row.get(0),
         )?)

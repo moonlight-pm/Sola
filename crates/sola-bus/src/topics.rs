@@ -2013,6 +2013,26 @@ pub struct MailStatus {
     pub inbox_unread: u32,
 }
 
+/// Live unread count for an app (`Topic::AppUnread`, sticky per `app_id`).
+/// `sola-shell` paints a menubar badge with the app's icon and count while
+/// the app has a window and `unread > 0`. Retracted when the app quits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUnread {
+    pub app_id: String,
+    pub unread: u32,
+}
+
+/// Source app → shell: take back notifications emitted earlier (for instance,
+/// messages read on another device). `tag: None` clears all live cards and
+/// the menubar light for `app_id`; `tag: Some(t)` clears matching live cards
+/// and puts out the light when `t` was its newest notification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationDismiss {
+    pub app_id: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
 /// The vault's state for anyone to show (`Topic::VaultState`, sticky,
 /// from `sola-vaultd`). Never a secret: no item names, no values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2424,6 +2444,15 @@ define_topics! {
     // Appended last.
     #[persistent(keys = [app_id])]
     DropDown(DropDown),
+
+    // Live unread count for an app (e.g. Signal → shell). Sticky, keyed by
+    // app_id; retracted when the app quits. Appended last.
+    #[sticky(keys = [app_id])]
+    AppUnread(AppUnread),
+
+    // An app takes back a notification it emitted (e.g. a message read on
+    // another device → shell). Appended last.
+    NotificationDismiss(NotificationDismiss),
 }
 
 #[cfg(test)]
@@ -2926,6 +2955,7 @@ mod tests {
         assert_eq!(TopicKind::RegisteredChords.behavior(), Behavior::Sticky);
         assert_eq!(TopicKind::SetAppMenu.behavior(), Behavior::Sticky);
         assert_eq!(TopicKind::MailStatus.behavior(), Behavior::Sticky);
+        assert_eq!(TopicKind::AppUnread.behavior(), Behavior::Sticky);
         // Ephemeral variants
         assert_eq!(TopicKind::LaunchApp.behavior(), Behavior::Ephemeral);
         assert_eq!(TopicKind::Frame.behavior(), Behavior::Ephemeral);
@@ -2936,6 +2966,38 @@ mod tests {
             TopicKind::NotificationActivate.behavior(),
             Behavior::Ephemeral
         );
+        assert_eq!(
+            TopicKind::NotificationDismiss.behavior(),
+            Behavior::Ephemeral
+        );
+    }
+
+    #[test]
+    fn app_unread_and_notification_dismiss_roundtrip() {
+        let unread = AppUnread {
+            app_id: "sola-signal".into(),
+            unread: 7,
+        };
+        let msg = Topic::AppUnread(unread.clone()).to_message();
+        assert_eq!(msg.topic, "AppUnread");
+        assert!(TopicKind::AppUnread.behavior().is_sticky());
+        assert_eq!(msg.keys, vec!["sola-signal"]);
+        match Topic::parse(&msg) {
+            Some(Topic::AppUnread(got)) => assert_eq!(got, unread),
+            other => panic!("expected AppUnread, got {other:?}"),
+        }
+
+        let dismiss = NotificationDismiss {
+            app_id: "sola-signal".into(),
+            tag: Some("conversation:5".into()),
+        };
+        let msg = Topic::NotificationDismiss(dismiss.clone()).to_message();
+        assert_eq!(msg.topic, "NotificationDismiss");
+        assert!(!TopicKind::NotificationDismiss.behavior().is_sticky());
+        match Topic::parse(&msg) {
+            Some(Topic::NotificationDismiss(got)) => assert_eq!(got, dismiss),
+            other => panic!("expected NotificationDismiss, got {other:?}"),
+        }
     }
 
     #[test]
