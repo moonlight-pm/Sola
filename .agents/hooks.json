@@ -1,0 +1,23 @@
+{
+  "impeccable-design-detector": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/impeccable-agy-hook.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/impeccable-agy-hook.py PreInvocation",
+        "timeout": 12
+      }
+    ]
+  }
+}

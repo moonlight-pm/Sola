@@ -26,3 +26,7 @@ crates/*/Cargo.lock
 # Local font stash (SF Pro, etc.) — binaries only; README is tracked
 .local/fonts/**
 !.local/fonts/README.md
+
+# Local per-developer Impeccable hook consent & cache
+/.impeccable/config.local.json
+/.impeccable/hook.cache.json
