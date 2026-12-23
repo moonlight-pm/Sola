@@ -165,8 +165,10 @@ leaves when there is a connection, across restarts.
 - 2026-12-23 (Joshua: "If i read my messages on signal (sola-signal or
   otherwise) on one computer, the notification for sola-signal on others
   should clear. Also, currently the sola menubar icon does not show a count
-  of unread messages, it should."; branch `signal-unread-menubar`, not
-  merged or applied yet): added `Topic::AppUnread` (sticky, keyed by
+  of unread messages, it should."; merged to master `87b69799` from
+  `signal-unread-menubar` (`4f46cb80`), applied on novus as `pkg:sola`
+  `fd40174c057c` and `pkg:sola-signal` `e93c75748502` from `next@87b69799`,
+  not published): added `Topic::AppUnread` (sticky, keyed by
   `app_id`) and `Topic::NotificationDismiss` (ephemeral, `app_id` +
   optional `tag`) to `sola-bus`; generalized `sola-shell`'s top-row unread
   badge and workspace unread mark so Signal (and Mail) show their icon +
