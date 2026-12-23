@@ -215,11 +215,10 @@ impl Receiver {
 }
 
 pub fn service_id(binary: Option<&[u8]>, text: Option<&str>) -> Option<ServiceId> {
-    match (binary, text) {
-        (Some(bytes), _) if !bytes.is_empty() => ServiceId::parse_from_service_id_binary(bytes),
-        (_, Some(text)) if !text.is_empty() => ServiceId::parse_from_service_id_string(text),
-        _ => None,
-    }
+    binary
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(ServiceId::parse_from_service_id_binary)
+        .or_else(|| text.filter(|text| !text.is_empty()).and_then(ServiceId::parse_from_service_id_string))
 }
 
 /// Take the padding off: zeros back to a 0x80 marker.

@@ -9,7 +9,7 @@ use std::time::Duration;
 use iced::Task;
 use sola_bus::topics::{
     AppMenuPayload, AppNotification, AppToast, Application, ChordEvent, FocusTarget,
-    LaunchResultPayload, MailStatus, MenuActionPayload, MouseClickedPayload, MouseEnteredPayload,
+    LaunchResultPayload, MenuActionPayload, MouseClickedPayload, MouseEnteredPayload,
     OutputGeometry, Topic, UserAppExitedPayload, Window, WindowFacts, WindowPlace, WindowRect,
     Zone,
 };
@@ -172,8 +172,16 @@ impl Shell {
             }
             Topic::AppToast(t) => self.on_app_toast(t),
             Topic::AppNotification(n) => self.on_app_notification(n),
+            Topic::NotificationDismiss(d) => {
+                self.on_notification_dismiss(&d.app_id, d.tag.as_deref());
+                Task::none()
+            }
             Topic::MailStatus(s) => {
-                self.on_mail_status(s, message.sticky);
+                self.on_app_unread(crate::app::MAIL_APP, s.inbox_unread, message.sticky);
+                Task::none()
+            }
+            Topic::AppUnread(u) => {
+                self.on_app_unread(&u.app_id, u.unread, message.sticky);
                 Task::none()
             }
             Topic::VaultState(v) => {
@@ -1021,22 +1029,36 @@ impl Shell {
     ///
     /// If we were still showing "Opening …" for this app, clear that pending
     /// state either way so a hung toast does not outlive a dead process.
-    /// Mail is lit when its unread count goes up (not when it is first
-    /// heard).
-    fn on_mail_status(&mut self, s: MailStatus, sticky: bool) {
+    /// An app's unread count (`Topic::MailStatus` or `Topic::AppUnread`).
+    /// Lights the app when its count goes up (not when first heard), and puts
+    /// its light out when the count drops to 0 or is retracted.
+    fn on_app_unread(&mut self, app_id: &str, unread: u32, sticky: bool) {
+        let key = app_id.to_ascii_lowercase();
         if !sticky {
-            self.inbox_unread = None;
+            self.app_unread.remove(&key);
+            self.notify.put_out(app_id);
             return;
         }
-        if self.inbox_unread.is_some_and(|was| s.inbox_unread > was) {
-            self.light(crate::app::MAIL_APP, None);
+        let was = self.app_unread.insert(key, unread);
+        if unread == 0 {
+            self.notify.put_out(app_id);
+        } else if was.is_some_and(|was| unread > was) {
+            self.light(app_id, None);
         }
-        self.inbox_unread = Some(s.inbox_unread);
+    }
+
+    fn on_notification_dismiss(&mut self, app_id: &str, tag: Option<&str>) {
+        if self.notify.dismiss_by(app_id, tag) {
+            self.emit_overlay_frames();
+            self.emit_composition();
+        }
     }
 
     fn on_user_app_exited(&mut self, e: UserAppExitedPayload) -> Task<Msg> {
-        if e.app_id.eq_ignore_ascii_case("sola-mail") {
-            self.inbox_unread = None;
+        self.app_unread.remove(&e.app_id.to_ascii_lowercase());
+        if self.notify.dismiss_by(&e.app_id, None) {
+            self.emit_overlay_frames();
+            self.emit_composition();
         }
         // Mid-open, the ghost row goes either way (a clean exit is often a
         // second copy handing off to the running one).

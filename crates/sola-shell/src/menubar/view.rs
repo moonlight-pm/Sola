@@ -172,7 +172,7 @@ pub fn view(shell: &crate::app::Shell) -> Element<'_, Msg> {
 
     // Notifications: an icon per app with news since you were last in it
     // (a Sola app's glyph, a web app's favicon), the one lit last at the
-    // left; then mail, there for its unread count too, lit or not.
+    // left; then apps with an unread count (Mail, Signal, ...), lit or not.
     let mut notes: Vec<Element<'_, Msg>> = Vec::new();
     let mut notes_w: Vec<f32> = Vec::new();
     for lit in shell.lit_apps() {
@@ -180,14 +180,17 @@ pub fn view(shell: &crate::app::Shell) -> Element<'_, Msg> {
         notes.push(item(extra_icon(name, accent), Msg::RaiseLit(lit.app_id.clone())));
         notes_w.push(f32::from(ICON_SIZE));
     }
-    if let Some(unread) = shell.mail_unread_badge() {
-        let tint = if shell.notify.lit(crate::app::MAIL_APP).is_some() {
+    for (app_id, unread) in shell.unread_badges() {
+        let tint = if shell.notify.lit(app_id).is_some() {
             accent
         } else {
             fg
         };
-        let mail = Msg::RaiseLit(crate::app::MAIL_APP.into());
-        notes.push(item(extra_badge("lucide/mail", unread, tint), mail));
+        let name = shell.app_icon(app_id);
+        notes.push(item(
+            extra_badge(name, unread, tint),
+            Msg::RaiseLit(app_id.to_string()),
+        ));
         notes_w.push(glyph_and(&sola_kit::components::count_label(unread)));
     }
 
@@ -398,7 +401,7 @@ fn extra_icon(name: &str, color: Color) -> Element<'static, Msg> {
 
 /// Glyph + chrome count, lifted as a pair so the numeral sits on the
 /// same band as CPU and the icon matches a lone extra (an app, bluetooth).
-fn extra_badge(name: &'static str, count: u32, color: Color) -> Element<'static, Msg> {
+fn extra_badge(name: &str, count: u32, color: Color) -> Element<'static, Msg> {
     let label = sola_kit::components::count_label(count);
     chrome_nudge(
         row![

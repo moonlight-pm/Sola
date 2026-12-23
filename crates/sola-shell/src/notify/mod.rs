@@ -219,6 +219,54 @@ impl NotifyState {
             .retain(|l| l.newest.as_ref().is_none_or(|n| n.id != id));
         before != (self.live.len(), self.lit.len())
     }
+
+    /// The app took back its notification (for instance, a message read on
+    /// another device): matching live cards go, and the app's light goes
+    /// when `tag` is `None` or matches its newest notification (falling back
+    /// to another live card of the app if one remains).
+    pub fn dismiss_by(&mut self, app_id: &str, tag: Option<&str>) -> bool {
+        let before_live = self.live.len();
+        self.live.retain(|b| {
+            !(b.n.app_id.eq_ignore_ascii_case(app_id)
+                && tag.is_none_or(|t| b.n.tag.as_deref() == Some(t)))
+        });
+        let live_changed = self.live.len() != before_live;
+
+        let lit_changed = match tag {
+            None => {
+                let before_lit = self.lit.len();
+                self.put_out(app_id);
+                self.lit.len() != before_lit
+            }
+            Some(t) => {
+                let replacement = self
+                    .live
+                    .iter()
+                    .rev()
+                    .find(|b| b.n.app_id.eq_ignore_ascii_case(app_id))
+                    .map(|b| b.n.clone());
+                let mut changed = false;
+                self.lit.retain_mut(|l| {
+                    let matches = l.app_id.eq_ignore_ascii_case(app_id)
+                        && l.newest
+                            .as_ref()
+                            .is_some_and(|n| n.tag.as_deref() == Some(t));
+                    if !matches {
+                        return true;
+                    }
+                    changed = true;
+                    if let Some(next) = replacement.clone() {
+                        l.newest = Some(next);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                changed
+            }
+        };
+        live_changed || lit_changed
+    }
 }
 
 pub fn open_window() -> (window::Id, iced::Task<window::Id>) {
@@ -383,5 +431,53 @@ mod tests {
         );
         assert!(!s.live[0].n.id.is_empty());
         assert_eq!(s.live[0].generation, g);
+    }
+
+    #[test]
+    fn dismiss_by_tag_clears_matching_card_and_falls_back_or_puts_out() {
+        let mut s = NotifyState::default();
+        let t0 = Instant::now();
+        let sig = |id: &str, tag: &str| AppNotification {
+            app_id: "sola-signal".into(),
+            source: "Signal".into(),
+            title: id.into(),
+            ..n(id, Some(tag))
+        };
+        s.push(sig("a", "conversation:1"), t0);
+        s.light("sola-signal", Some(sig("a", "conversation:1")));
+        s.push(sig("b", "conversation:2"), t0);
+        s.light("sola-signal", Some(sig("b", "conversation:2")));
+
+        // Dismissing the newest tag while another card is live falls back to the remaining live card.
+        assert!(s.dismiss_by("sola-signal", Some("conversation:2")));
+        assert_eq!(s.live.len(), 1);
+        assert_eq!(s.live[0].n.id, "a");
+        assert_eq!(
+            s.lit("sola-signal")
+                .and_then(|l| l.newest.as_ref())
+                .map(|n| n.id.as_str()),
+            Some("a")
+        );
+
+        // Dismissing the last tag removes the card and puts the app out.
+        assert!(s.dismiss_by("sola-signal", Some("conversation:1")));
+        assert!(s.live.is_empty());
+        assert!(s.lit("sola-signal").is_none());
+
+        // Dismissing an already-expired newest notification still puts out the light.
+        s.light("sola-signal", Some(sig("c", "conversation:3")));
+        assert!(s.dismiss_by("sola-signal", Some("conversation:3")));
+        assert!(s.lit("sola-signal").is_none());
+
+        // Dismissing with tag None clears all cards and the light for that app only.
+        s.push(sig("d", "conversation:4"), t0);
+        s.light("sola-signal", Some(sig("d", "conversation:4")));
+        s.push(slack("e"), t0);
+        s.light("web-slack", Some(slack("e")));
+        assert!(s.dismiss_by("sola-signal", None));
+        assert!(s.lit("sola-signal").is_none());
+        assert!(s.live.iter().all(|b| b.n.app_id != "sola-signal"));
+        assert!(s.lit("web-slack").is_some());
+        assert_eq!(s.live.len(), 1);
     }
 }

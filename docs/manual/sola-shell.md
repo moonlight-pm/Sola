@@ -216,7 +216,7 @@ a mute button and its devices. Click a device to make it the default
 last level and default it saw, and a change waits until WirePlumber
 answers.
 
-### Apps with news, and mail
+### Apps with news, and unread counts
 
 - **An app with news**: an app that sends a notification while you are
   not in it shows its icon here, in the accent: a Sola app's glyph, a web
@@ -224,12 +224,17 @@ answers.
   left; one already here keeps its place. Click it to go where its newest
   notification goes, as clicking its card does. Being in the app again
   (clicking it, a row in the bar, the pointer resting on its window) puts
-  the icon out. An icon shows only while its app has a window. Projects
-  is not here: its sessions have [islands of their own](#agent-islands).
-- **Mail**: an envelope and the inbox's unread count, at the right of the
-  island, while Mail has a window and there is unread mail. It is in the
-  accent when the count has gone up since you were last in Mail, plain
-  otherwise. Click it to bring Mail forward.
+  the icon out, and an app can also clear its own light when its news is
+  read elsewhere (such as Signal read on another device). An icon shows
+  only while its app has a window. Projects is not here: its sessions have
+  [islands of their own](#agent-islands).
+- **Unread counts (Mail, Signal)**: an app that reports an unread count
+  shows its icon and count at the right of the island while it has a window
+  and unread items remain (Mail's envelope and inbox count; Signal's bubble
+  and unmuted unread count). It is in the accent while the app is lit (its
+  count went up or a notification arrived since you were last in it), plain
+  otherwise, and clears when unread reaches zero or its notifications are
+  dismissed. Click it to bring the app forward.
 
 ### The mouse and Bluetooth
 
@@ -389,7 +394,8 @@ whose app restarts within 30 seconds takes the place it left.
 
 The head of the bar names the workspace you are on. A diamond beside the
 name means a window on another workspace waits on a decision; a dot, that
-a Mail window on another workspace has unread mail.
+an app with unread messages (Mail, Signal) on another workspace has unread
+items.
 
 Click the head for the workspace menu: every workspace (the current one
 checked, Super+1 to Super+9 beside the first nine; click one to show it),
@@ -412,8 +418,8 @@ Settings → Appearance → Workspaces → **Islands in the top row** takes the
 head off the bar and puts each workspace in an island of its own, right of
 the flower. An island shows the workspace's number (its place: Super+1 to
 Super+9), its name and a dot. On a workspace you are not on, a diamond means
-a window there waits on a decision, and a mail icon that you have unread mail
-and Mail is there. When other islands follow (Projects sessions asking or
+a window there waits on a decision, and an app icon (such as Mail or Signal)
+that a window there has unread messages. When other islands follow (Projects sessions asking or
 finished), a thin line sets the workspaces apart from them.
 
 - **Click** an island to show that workspace. Click the one showing for its
@@ -810,8 +816,10 @@ app's icon, the source, the title and the text. Click it to bring its app
 forward (the app is told which notification it was); × dismisses it. Up
 to three cards show at once. A card leaves after six seconds; a newer
 card pushes the oldest out. Either way its app stays lit in the top row
-until you are in it ([Apps with news](#apps-with-news-and-mail)); × on
-the app's newest card puts it out too.
+until you are in it ([Apps with news](#apps-with-news-and-unread-counts)); × on
+the app's newest card puts it out too, and an app can withdraw its own cards
+and light when the underlying item is read elsewhere (for example, Signal
+messages read on another computer or phone).
 Calendar's reminders are the exception: they stay until you click or
 dismiss them (up to six). A notification that updates an earlier one
 (the same tag) replaces it rather than stacking.

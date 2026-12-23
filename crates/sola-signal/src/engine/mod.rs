@@ -201,6 +201,13 @@ struct Engine {
     stuck: Option<(Id, usize)>,
     /// Nothing is sent before this: the wait after a send was put off.
     hold: Option<tokio::time::Instant>,
+    /// True once this connection has received `ServerEvent::QueueEmpty`.
+    /// While false, incoming `Arrived` notifications wait so messages that
+    /// were already read on another device (with a `SyncMessage.read` right
+    /// behind them in the server queue) do not flash desk notifications.
+    caught_up: bool,
+    /// `Arrived` messages held until `QueueEmpty`.
+    pending_arrived: Vec<inbox::Arrived>,
 }
 
 impl Engine {
@@ -227,6 +234,8 @@ impl Engine {
             early: Vec::new(),
             stuck: None,
             hold: None,
+            caught_up: false,
+            pending_arrived: Vec::new(),
         })
     }
 
@@ -305,6 +314,8 @@ impl Engine {
         }
         self.epoch += 1;
         self.early.clear();
+        self.caught_up = false;
+        self.pending_arrived.clear();
         *self.shared.wire.borrow_mut() = None;
         (self.emit)(Event::Connecting);
         let (epoch, net, inputs) = (self.epoch, self.net.clone(), self.inputs.clone());
@@ -461,7 +472,11 @@ impl Engine {
                 // Answered once it is kept: until then the server holds it.
                 send_ack(http::StatusCode::OK).map_err(|e| anyhow!("ack: {e}"))?;
             }
-            ServerEvent::QueueEmpty => tracing::info!("caught up with the server's queue"),
+            ServerEvent::QueueEmpty => {
+                tracing::info!("caught up with the server's queue");
+                self.caught_up = true;
+                self.flush_arrived()?;
+            }
             ServerEvent::ServerTimestamp(_) => {}
             ServerEvent::Alerts(alerts) => {
                 if !alerts.is_empty() {
@@ -505,17 +520,11 @@ impl Engine {
             (self.emit)(Event::People);
         }
         for arrived in fx.arrived {
-            let chats = self.store().chats()?;
-            let Some(chat) = chats.iter().find(|chat| chat.id == arrived.conversation) else { continue };
-            let sender = self.store().recipient(arrived.sender)?.name();
-            let title = if chat.group { format!("{sender} in {}", chat.title) } else { sender };
-            (self.emit)(Event::Arrived {
-                conversation: arrived.conversation,
-                sender: arrived.sender,
-                title,
-                text: arrived.text,
-                muted: chat.muted,
-            });
+            if self.caught_up {
+                self.emit_arrived(arrived)?;
+            } else {
+                self.pending_arrived.push(arrived);
+            }
         }
         if let Some((conversation, sender, started)) = fx.typing {
             let who = self.store().recipient(sender)?.name();
@@ -539,6 +548,42 @@ impl Engine {
         }
         if let Some((who, device, notice)) = fx.unread_by {
             self.send_again(who, device, &notice).await?;
+        }
+        Ok(())
+    }
+
+    fn emit_arrived(&self, arrived: inbox::Arrived) -> Result<()> {
+        let chats = self.store().chats()?;
+        let Some(chat) = chats.iter().find(|chat| chat.id == arrived.conversation) else { return Ok(()) };
+        let sender = self.store().recipient(arrived.sender)?.name();
+        let title = if chat.group { format!("{sender} in {}", chat.title) } else { sender };
+        (self.emit)(Event::Arrived {
+            conversation: arrived.conversation,
+            sender: arrived.sender,
+            title,
+            text: arrived.text,
+            muted: chat.muted,
+        });
+        Ok(())
+    }
+
+    /// Emit notifications for messages that arrived during queue catch-up and
+    /// are still unread once the queue drained (newest per conversation).
+    fn flush_arrived(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_arrived);
+        let mut latest_by_conversation: Vec<inbox::Arrived> = Vec::new();
+        for arrived in pending {
+            if !self.store().is_message_unread(arrived.message)? {
+                continue;
+            }
+            if let Some(pos) = latest_by_conversation.iter().position(|a| a.conversation == arrived.conversation) {
+                latest_by_conversation[pos] = arrived;
+            } else {
+                latest_by_conversation.push(arrived);
+            }
+        }
+        for arrived in latest_by_conversation {
+            self.emit_arrived(arrived)?;
         }
         Ok(())
     }
@@ -946,12 +991,14 @@ impl Engine {
                 (self.emit)(Event::Changed(conversation));
             }
             Command::Read { conversation } => {
-                let read = self.store().read_conversation(conversation, now())?;
-                if read.is_empty() {
+                let (changed, read) = self.store().read_conversation(conversation, now())?;
+                if !changed {
                     return Ok(());
                 }
                 (self.emit)(Event::Changed(conversation));
-                self.tell_of_reading(read)?;
+                if !read.is_empty() {
+                    self.tell_of_reading(read)?;
+                }
             }
             Command::React { message, emoji } => {
                 let (conversation, author, target) = self.store().message_address(message)?;
@@ -1072,8 +1119,8 @@ impl Engine {
             let timestamps: Vec<u64> = by_sender.iter().map(|(_, timestamp)| *timestamp).collect();
             seen.extend(timestamps.iter().map(|timestamp| sync_message::Read {
                 sender_aci: Some(aci.service_id_string()),
+                sender_aci_binary: Some(ServiceId::from(aci).service_id_binary()),
                 timestamp: Some(*timestamp),
-                ..Default::default()
             }));
             if receipts {
                 let receipt = proto::ReceiptMessage { r#type: Some(receipt_message::Type::Read as i32), timestamp: timestamps };

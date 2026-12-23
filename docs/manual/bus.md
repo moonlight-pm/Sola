@@ -307,6 +307,7 @@ The fade and the dim are described in [Compositor § The idle fade](compositor.m
 |---|---|---|---|---|
 | `MailConfig` | Mail accounts, identities, filter rules | Settings | Mail, Settings | Persistent |
 | `MailStatus` | `inbox_unread` | Mail; retracted when Mail quits | Shell (the unread count in the top row) | Sticky |
+| `AppUnread` | `app_id`, `unread` | Signal (and any app showing an unread count); retracted when it quits | Shell (the unread count in the top row, and the workspace unread mark) | Sticky, one per `app_id` |
 | `CalendarConfig` | Calendar accounts and the calendar list | Settings, Calendar | Calendar, Settings | Persistent |
 | `CalendarAgenda` | `days`, today through the next week: each a `date` (`YYYY-MM-DD`) and its `events` (`id`, `title`, `color`, `all_day`, `start`, `end` in unix seconds, `location`) | Calendar | Shell (the clock's panel, also while Calendar is closed) | Persistent |
 | `VaultState` | `signed_in`, `unlocked`, `email`, `server` (its web vault's address), `synced_at` (unix seconds of the last sync that worked, or of the one kept on disk after an unlock without network), `syncing`, `sync_error`, `items` (the trash not counted; 0 while locked); no item names and no values | `sola-vaultd`, on every change ([Vault](sola-vault.md)) | Shell (the flower menu has **Lock Vault** while `unlocked`) | Sticky |
@@ -322,8 +323,9 @@ their files if they exist.
 | `OpenUrl` | `url`, `activate` | Nothing in Sola; `solactl emit` can | Browser (a new page window, in front if `activate` is set; ignores a message from itself); Shell (starts Browser with the URL when it is not running) | Ephemeral |
 | `OpenImage` | `path`, `activate`, optional `app_id` (absent means Paint) | A second Paint launch, handing its paths to the running one | Paint, Preview (each only when addressed) | Ephemeral |
 | `AppToast` | `text` | Browser (after Use as Desktop Background); `solactl emit` can | Shell (the top row, 5 seconds) | Ephemeral |
-| `AppNotification` | `id`, `app_id`, `source`, `title`, `body`, optional `tag`, `tab_id`, `url` | Browser (pages and web apps), Calendar (reminders), Projects | Shell (a card on the desk) | Ephemeral |
+| `AppNotification` | `id`, `app_id`, `source`, `title`, `body`, optional `tag`, `tab_id`, `url` | Browser (pages and web apps), Calendar (reminders), Projects, Signal | Shell (a card on the desk) | Ephemeral |
 | `NotificationActivate` | The clicked notification's `id`, `app_id`, `tab_id`, `url` | Shell | The app named by `app_id`: Browser (and its web apps), Calendar, Projects | Ephemeral |
+| `NotificationDismiss` | `app_id`, optional `tag` | Signal (when messages are read locally or on another device) | Shell (removes matching live cards and puts out the top-row light) | Ephemeral |
 | `AgentIsland` | A session's `key` (its pane), `name`, `project`, `state` (`Waiting` or `Done`), `title`, `since` | Projects; retracted when the session works again, closes, is looked at, or is dismissed | Shell (its island in the top row) | Sticky by `key` |
 | `AgentIslandAction` | An island's `key` and what was done: `Show`, `Dismiss` | Shell | Projects (brings up its session's window, or lets it go) | Ephemeral |
 | `ClientConnected` | An app id | `sola-bus` on `$identify`; replayed as the roster | No app; Monitor shows it | Ephemeral |

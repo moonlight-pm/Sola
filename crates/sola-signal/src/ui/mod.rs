@@ -13,6 +13,7 @@ mod video_surface;
 mod video_viewer;
 mod when;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use iced::widget::scrollable::Viewport;
 use iced::widget::{Id as WidgetId, Space, Stack, column, container, image, row, text_editor};
 use iced::{Element, Event as IcedEvent, Length, Size, Subscription, Task, Theme, event, keyboard, window};
 use sola_bus::Message;
-use sola_bus::topics::{AppNotification, Topic};
+use sola_bus::topics::{AppNotification, AppUnread, NotificationDismiss, Topic};
 use sola_kit::app::{apply_theme_update, bus_subscription, is_self_quit};
 use sola_kit::clipboard::Offer;
 use sola_kit::components::file_picker::{FilePicker, Message as PickerMsg, Outcome};
@@ -320,6 +321,10 @@ pub struct App {
     media_muted: bool,
     pending_open: Option<(Id, MediaKind)>,
     request_seq: u64,
+    /// Last unread count published on `Topic::AppUnread`.
+    published_unread: Option<u32>,
+    /// Conversations for which we emitted a desk notification since last focus.
+    notified: BTreeSet<Id>,
 }
 
 fn editor_id() -> WidgetId {
@@ -373,6 +378,8 @@ impl App {
             media_muted: false,
             pending_open: None,
             request_seq: 0,
+            published_unread: None,
+            notified: BTreeSet::new(),
         };
         app.take_account();
         // Pictures pasted and never sent, plus on-demand link downloads from earlier runs.
@@ -395,7 +402,7 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        match self.chats.iter().filter(|chat| !chat.muted).map(|chat| chat.unread).sum::<u32>() {
+        match unread_total(&self.chats) {
             0 => "Signal".into(),
             unread => format!("Signal · {unread}"),
         }
@@ -542,6 +549,7 @@ impl App {
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
                 if focused {
+                    self.notified.clear();
                     self.mark_read();
                 }
             }
@@ -1353,10 +1361,18 @@ impl App {
             self.viewer = None;
             self.audio = None;
             self.keep_draft();
+            self.retract_unread();
             return iced::exit();
         }
         let pdf_task = if chrome_changed { self.sync_pdf_viewport() } else { Task::none() };
         let menu_task = match Topic::parse(message) {
+            Some(Topic::Replayed) => {
+                if matches!(self.linked, Linked::Yes) {
+                    self.published_unread = None;
+                    self.publish_unread(unread_total(&self.chats));
+                }
+                Task::none()
+            }
             Some(Topic::MenuAction(action)) if action.app_id == APP_ID => self.on_menu(&action.action_id),
             _ => Task::none(),
         };
@@ -1369,6 +1385,7 @@ impl App {
                 self.viewer = None;
                 self.audio = None;
                 self.keep_draft();
+                self.retract_unread();
                 iced::exit()
             }
             "cut" if self.viewer.is_none() || self.picker.is_some() => self.menu_edit(MenuEdit::Cut),
@@ -1472,12 +1489,14 @@ impl App {
         match event {
             Event::Unlinked => {
                 self.linked = Linked::No { code: None, failed: None };
+                self.chats.clear();
                 self.open = None;
                 self.compose = None;
                 self.viewer = None;
                 self.audio = None;
                 self.pending_open = None;
                 self.typing.clear();
+                self.retract_unread();
                 tell(Command::Link { device_name: DEVICE_NAME.into() });
             }
             Event::LinkCode(url) => self.linked = Linked::No { code: code(&url), failed: None },
@@ -1508,6 +1527,11 @@ impl App {
             Event::Arrived { conversation, sender, title, text, muted } => {
                 self.typing.on_arrived(conversation, sender);
                 if !muted && !(self.focused && self.open == Some(conversation)) {
+                    // Refresh unread count before emitting the notification so
+                    // the shell has the new count in the same burst.
+                    self.stale_list = false;
+                    self.read_list();
+                    self.notified.insert(conversation);
                     notify(conversation, &title, &text);
                 }
             }
@@ -1574,9 +1598,37 @@ impl App {
                 for chat in chats.iter_mut().filter(|chat| chat.recipient == Some(self.me)) {
                     chat.title = "Note to Self".into();
                 }
+                let delta = unread_delta(&self.chats, &chats, &mut self.notified);
                 self.chats = chats;
+                if delta.dismiss_all {
+                    dismiss_notification(None);
+                } else {
+                    for tag in delta.dismiss_tags {
+                        dismiss_notification(Some(tag));
+                    }
+                }
+                self.publish_unread(delta.total);
             }
             Err(e) => tracing::warn!("reading the conversations: {e:#}"),
+        }
+    }
+
+    fn publish_unread(&mut self, unread: u32) {
+        if self.published_unread == Some(unread) {
+            return;
+        }
+        self.published_unread = Some(unread);
+        if let Some(Ok(mut bus)) = sola_kit::app::try_bus().map(|b| b.lock()) {
+            let _ = bus.emit(Topic::AppUnread(AppUnread { app_id: APP_ID.into(), unread }));
+        }
+    }
+
+    fn retract_unread(&mut self) {
+        self.notified.clear();
+        self.published_unread = None;
+        dismiss_notification(None);
+        if let Some(Ok(mut bus)) = sola_kit::app::try_bus().map(|b| b.lock()) {
+            let _ = bus.retract(Topic::AppUnread(AppUnread { app_id: APP_ID.into(), unread: 0 }));
         }
     }
 
@@ -1811,6 +1863,57 @@ fn code(url: &str) -> Option<image::Handle> {
     Some(image::Handle::from_rgba(side as u32, side as u32, pixels))
 }
 
+fn conversation_tag(conversation: Id) -> String {
+    format!("conversation:{conversation}")
+}
+
+fn unread_total(chats: &[Chat]) -> u32 {
+    chats.iter().filter(|chat| !chat.muted).map(|chat| chat.unread).sum()
+}
+
+/// What a refresh of the conversation list means for the desk: the new
+/// total unread count across unmuted conversations, which conversation
+/// notification tags to take back, and whether all Signal notifications
+/// should clear (every notified chat or total unread just reached 0).
+#[derive(Debug, PartialEq, Eq)]
+struct UnreadDelta {
+    total: u32,
+    dismiss_tags: Vec<String>,
+    dismiss_all: bool,
+}
+
+fn unread_delta(old: &[Chat], new: &[Chat], notified: &mut BTreeSet<Id>) -> UnreadDelta {
+    let old_total = unread_total(old);
+    let new_total = unread_total(new);
+    let was_notified = !notified.is_empty();
+    let mut dismiss_tags = Vec::new();
+    for prev in old.iter().filter(|chat| !chat.muted && chat.unread > 0) {
+        let still_unread = new
+            .iter()
+            .find(|chat| chat.id == prev.id)
+            .is_some_and(|chat| !chat.muted && chat.unread > 0);
+        if !still_unread {
+            notified.remove(&prev.id);
+            dismiss_tags.push(conversation_tag(prev.id));
+        }
+    }
+    notified.retain(|&id| {
+        let still_unread = new
+            .iter()
+            .find(|chat| chat.id == id)
+            .is_some_and(|chat| !chat.muted && chat.unread > 0);
+        if !still_unread {
+            let tag = conversation_tag(id);
+            if !dismiss_tags.contains(&tag) {
+                dismiss_tags.push(tag);
+            }
+        }
+        still_unread
+    });
+    let dismiss_all = (old_total > 0 && new_total == 0) || (was_notified && notified.is_empty());
+    UnreadDelta { total: new_total, dismiss_tags, dismiss_all }
+}
+
 /// Tell the desk of a message; one card per conversation, the newest.
 fn notify(conversation: Id, title: &str, text: &str) {
     let mut body: String = text.chars().take(240).collect();
@@ -1823,12 +1926,19 @@ fn notify(conversation: Id, title: &str, text: &str) {
         source: "Signal".into(),
         title: title.to_owned(),
         body,
-        tag: Some(format!("conversation:{conversation}")),
+        tag: Some(conversation_tag(conversation)),
         tab_id: None,
         url: None,
     };
-    if let Ok(mut bus) = sola_kit::app::bus().lock() {
+    if let Some(Ok(mut bus)) = sola_kit::app::try_bus().map(|b| b.lock()) {
         let _ = bus.emit(Topic::AppNotification(note));
+    }
+}
+
+/// Ask the shell to take back Signal's live cards and menubar light.
+fn dismiss_notification(tag: Option<String>) {
+    if let Some(Ok(mut bus)) = sola_kit::app::try_bus().map(|b| b.lock()) {
+        let _ = bus.emit(Topic::NotificationDismiss(NotificationDismiss { app_id: APP_ID.into(), tag }));
     }
 }
 
@@ -1954,5 +2064,84 @@ mod tests {
         typing.expire(t0 + Duration::from_secs(43));
         assert!(typing.is_empty());
         assert_eq!(typing.label(1), None);
+    }
+
+    fn chat(id: Id, unread: u32, muted: bool) -> Chat {
+        Chat {
+            id,
+            recipient: Some(id),
+            group: false,
+            title: format!("Chat {id}"),
+            own_name: None,
+            last_activity: 1,
+            unread,
+            muted,
+            expire_timer: 0,
+            draft: String::new(),
+            preview: String::new(),
+            preview_outgoing: false,
+            member_count: 0,
+            pending_count: 0,
+        }
+    }
+
+    #[test]
+    fn unread_delta_tracks_remote_reads_and_partial_clears() {
+        let mut notified = BTreeSet::new();
+        // Boot with 2 unread in chat 1 (plus muted chat 9, ignored).
+        let boot = vec![chat(1, 2, false), chat(9, 5, true)];
+        let d = unread_delta(&[], &boot, &mut notified);
+        assert_eq!(d, UnreadDelta { total: 2, dismiss_tags: vec![], dismiss_all: false });
+
+        // New message arrives in chat 2 while unfocused.
+        notified.insert(2);
+        let with_new = vec![chat(1, 2, false), chat(2, 1, false), chat(9, 5, true)];
+        let d = unread_delta(&boot, &with_new, &mut notified);
+        assert_eq!(d, UnreadDelta { total: 3, dismiss_tags: vec![], dismiss_all: false });
+
+        // Another new message arrives in chat 3 while still unfocused.
+        notified.insert(3);
+        let with_two = vec![chat(1, 2, false), chat(2, 1, false), chat(3, 1, false)];
+        let d = unread_delta(&with_new, &with_two, &mut notified);
+        assert_eq!(d, UnreadDelta { total: 4, dismiss_tags: vec![], dismiss_all: false });
+
+        // Chat 2 is read on another device: dismiss only chat 2 (chat 3 still notified).
+        let read_two = vec![chat(1, 2, false), chat(2, 0, false), chat(3, 1, false)];
+        let d = unread_delta(&with_two, &read_two, &mut notified);
+        assert_eq!(
+            d,
+            UnreadDelta {
+                total: 3,
+                dismiss_tags: vec!["conversation:2".into()],
+                dismiss_all: false,
+            }
+        );
+        assert_eq!(notified, BTreeSet::from([3]));
+
+        // Chat 3 is also read on another device: every notified chat is clear,
+        // so dismiss_all clears the accent light while chat 1 keeps total = 2.
+        let read_three = vec![chat(1, 2, false), chat(2, 0, false), chat(3, 0, false)];
+        let d = unread_delta(&read_two, &read_three, &mut notified);
+        assert_eq!(
+            d,
+            UnreadDelta {
+                total: 2,
+                dismiss_tags: vec!["conversation:3".into()],
+                dismiss_all: true,
+            }
+        );
+        assert!(notified.is_empty());
+
+        // Reading chat 1 (or muting it) drops total to 0 and emits dismiss_all.
+        let all_clear = vec![chat(1, 0, false), chat(2, 0, false), chat(3, 0, false)];
+        let d = unread_delta(&read_three, &all_clear, &mut notified);
+        assert_eq!(
+            d,
+            UnreadDelta {
+                total: 0,
+                dismiss_tags: vec!["conversation:1".into()],
+                dismiss_all: true,
+            }
+        );
     }
 }
