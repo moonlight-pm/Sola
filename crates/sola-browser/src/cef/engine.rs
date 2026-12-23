@@ -543,6 +543,13 @@ struct CefThreadState {
     favicon_tracker: RefCell<crate::favicon::FaviconTracker>,
     /// Favicon URLs that arrived before `on_after_created` pushed the tab.
     pending_favicon_urls: RefCell<std::collections::HashMap<i32, Vec<String>>>,
+    /// Set by `BrowserKeyboardHandler::on_pre_key_event` when an editable-field
+    /// Emacs chord (`Ctrl+A/E/F/B/N/P/K`) was re-dispatched via CDP, so
+    /// `dispatch_input` skips the follow-up `CHAR` event and pairs `KEYUP`.
+    emacs_intercepted: Cell<Option<(i32, u32)>>,
+    /// `(browser_id, vk)` keys whose `RAWKEYDOWN` was re-dispatched via CDP and
+    /// still await a matching `KEYUP`.
+    emacs_active_keys: RefCell<std::collections::HashSet<(i32, u32)>>,
 }
 
 /// OSR drag session: CEF gave us `DragData`; we must echo target events.
@@ -801,6 +808,8 @@ pub(super) fn run_worker(
         pending_favicon: RefCell::new(std::collections::HashMap::new()),
         favicon_tracker: RefCell::new(crate::favicon::FaviconTracker::default()),
         pending_favicon_urls: RefCell::new(std::collections::HashMap::new()),
+        emacs_intercepted: Cell::new(None),
+        emacs_active_keys: RefCell::new(std::collections::HashSet::new()),
     });
     CEF_STATE.with(|s| {
         s.set(state.clone())
@@ -1353,6 +1362,7 @@ cef::wrap_life_span_handler! {
             let state = cef_state();
             if let Some(b) = browser {
                 let bid = b.identifier();
+                state.emacs_active_keys.borrow_mut().retain(|(id, _)| *id != bid);
                 if close_devtools_browser(&state, bid) {
                     return;
                 }
@@ -1555,6 +1565,7 @@ fn make_osr_client() -> cef::Client {
     let jsdialog_handler = BrowserJsdialogHandler::new();
     let dialog_handler = BrowserDialogHandler::new();
     let find_handler = BrowserFindHandler::new();
+    let keyboard_handler = BrowserKeyboardHandler::new();
     BrowserClient::new(
         render_handler,
         life_span_handler,
@@ -1567,6 +1578,7 @@ fn make_osr_client() -> cef::Client {
         jsdialog_handler,
         dialog_handler,
         find_handler,
+        keyboard_handler,
     )
 }
 
@@ -3430,6 +3442,42 @@ cef::wrap_task! {
     }
 }
 
+// ── KeyboardHandler ───────────────────────────────────────────────
+
+cef::wrap_keyboard_handler! {
+    pub struct BrowserKeyboardHandler {}
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut cef::Browser>,
+            event: Option<&cef::KeyEvent>,
+            _os_event: Option<&mut cef::sys::XEvent>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(browser), Some(event)) = (browser, event) else {
+                return 0;
+            };
+            if event.focus_on_editable_field == 0 || event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            let vk = event.windows_key_code.max(0) as u32;
+            let Some(binding) = crate::cef::emacs_keys::lookup(vk, event.modifiers) else {
+                return 0;
+            };
+            let Some(host) = browser.host() else {
+                return 0;
+            };
+            if !crate::cef::emacs_keys::dispatch_keydown(&host, binding, event.modifiers) {
+                return 0;
+            }
+            let state = cef_state();
+            state.emacs_intercepted.set(Some((browser.identifier(), vk)));
+            1
+        }
+    }
+}
+
 cef::wrap_client! {
     pub struct BrowserClient {
         pub render_handler: cef::RenderHandler,
@@ -3443,6 +3491,7 @@ cef::wrap_client! {
         pub jsdialog_handler: cef::JsdialogHandler,
         pub dialog_handler: cef::DialogHandler,
         pub find_handler: cef::FindHandler,
+        pub keyboard_handler: cef::KeyboardHandler,
     }
 
     impl Client {
@@ -3518,6 +3567,10 @@ cef::wrap_client! {
 
         fn find_handler(&self) -> Option<cef::FindHandler> {
             Some(self.find_handler.clone())
+        }
+
+        fn keyboard_handler(&self) -> Option<cef::KeyboardHandler> {
+            Some(self.keyboard_handler.clone())
         }
     }
 }
@@ -3968,7 +4021,7 @@ fn process_cmd(state: &CefThreadState, cmd: Cmd<CefEngine>) -> bool {
             // dispatched to the active tab's browser host.
             if let Some(tab) = active_tab(state) {
                 if let Some(host) = tab.browser.host() {
-                    dispatch_input(state, &host, ev);
+                    dispatch_input(state, tab.browser_id, &host, ev);
                 }
             }
         }
@@ -4203,9 +4256,9 @@ fn process_cmd(state: &CefThreadState, cmd: Cmd<CefEngine>) -> bool {
         }
         Cmd::BoardInput { id, input } => {
             let target = tab_state_by_id(state, id)
-                .and_then(|t| Some((t.browser.host()?, t.board.get()?)));
-            if let Some((host, board)) = target {
-                dispatch_input(state, &host, board_input(input, board));
+                .and_then(|t| Some((t.browser_id, t.browser.host()?, t.board.get()?)));
+            if let Some((bid, host, board)) = target {
+                dispatch_input(state, bid, &host, board_input(input, board));
             }
         }
         Cmd::BoardFocus { id, focused } => {
@@ -4254,7 +4307,7 @@ fn process_cmd(state: &CefThreadState, cmd: Cmd<CefEngine>) -> bool {
         Cmd::DevToolsInput(ev) => {
             if let Some(dt) = state.devtools.borrow().as_ref() {
                 if let Some(host) = dt.tab.browser.host() {
-                    dispatch_input(state, &host, ev);
+                    dispatch_input(state, dt.tab.browser_id, &host, ev);
                 }
             }
         }
@@ -6545,7 +6598,12 @@ fn mint_engine_tab_id(state: &CefThreadState) -> TabId {
 /// is three events: RAWKEYDOWN → optional CHAR (for printable
 /// input) → KEYUP. KeyEvent::default() sets `size` correctly so
 /// CEF accepts it.
-fn dispatch_input(state: &CefThreadState, host: &cef::BrowserHost, ev: InputEvent) {
+fn dispatch_input(
+    state: &CefThreadState,
+    browser_id: i32,
+    host: &cef::BrowserHost,
+    ev: InputEvent,
+) {
     use cef::{KeyEvent, KeyEventType, MouseEvent};
     match ev {
         InputEvent::PointerMove { x, y, modifiers } => {
@@ -6660,9 +6718,15 @@ fn dispatch_input(state: &CefThreadState, host: &cef::BrowserHost, ev: InputEven
                 if vk == 0x1B {
                     osr_drag_cancel(state, host, 0, 0);
                 }
+                if let Some(binding) = crate::cef::emacs_keys::lookup(vk, modifiers) {
+                    ke.native_key_code = binding.xkb_keycode;
+                }
+                state.emacs_intercepted.set(None);
                 ke.type_ = KeyEventType::RAWKEYDOWN;
                 host.send_key_event(Some(&ke));
-                if let Some(ch) = character {
+                if state.emacs_intercepted.take() == Some((browser_id, vk)) {
+                    state.emacs_active_keys.borrow_mut().insert((browser_id, vk));
+                } else if let Some(ch) = character {
                     let mut char_ev = ke.clone();
                     char_ev.type_ = KeyEventType::CHAR;
                     char_ev.character = ch;
@@ -6670,6 +6734,17 @@ fn dispatch_input(state: &CefThreadState, host: &cef::BrowserHost, ev: InputEven
                     host.send_key_event(Some(&char_ev));
                 }
             } else {
+                let was_emacs = state
+                    .emacs_active_keys
+                    .borrow_mut()
+                    .remove(&(browser_id, vk));
+                let emacs_binding = was_emacs.then(|| crate::cef::emacs_keys::by_vk(vk)).flatten();
+                if let Some(binding) = emacs_binding {
+                    // Match RAWKEYDOWN's DomCode so JS `event.code` pairs with
+                    // the CDP keydown (and any suppressed_keys_ entry matches
+                    // this key alone, never Control's DomCode::NONE).
+                    ke.native_key_code = binding.xkb_keycode;
+                }
                 ke.type_ = KeyEventType::KEYUP;
                 host.send_key_event(Some(&ke));
             }

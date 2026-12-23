@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod board;
 pub mod cpu_import;
+pub mod emacs_keys;
 pub mod engine;
 pub mod frame;
 pub mod host;
